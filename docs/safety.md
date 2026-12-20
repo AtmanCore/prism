@@ -8,6 +8,7 @@
 - **Reviewed repos can't configure Claude.** Reviews use `--setting-sources user`, so a PR's own `.claude/settings.json` (hooks, permissions), `.mcp.json` and `CLAUDE.md` are ignored. Your own `~/.claude` settings, hooks and `CLAUDE.md` still apply to reviews.
 - **Trust boundary:** the code pass runs the repo's own lint tooling (`make lint`, `npm run lint`, …) in the worktree, and that executes code from the PR. Anything the PR runs can read every token in `.env` (GitHub, Claude, Atlassian). Use this on repos whose contributors you trust (your org's PRs). PRs from forks are listed but only reviewed when you click **Review** (`github.auto_review_forks` changes that).
 - **Local only:** the server binds to `127.0.0.1`, answers only requests addressed to `localhost`/`127.0.0.1` (which blocks DNS-rebinding pages), and POST endpoints reject cross-site requests. The knowledge-base folder picker can only see inside your home folder.
+- **Dictation uses your browser, not PRism.** When you use the mic in the agent chat, the browser turns speech into text and may send the audio to its own speech service (Chrome uses Google's). PRism never receives or stores audio, only the message you send.
 - **Reviews only read knowledge bases.** Secrets are never resolved and no service is started. The exceptions are ones you set up: a KB's `refresh_command` runs before reviews, and **Refresh now** on a skill-built KB lets Claude write inside that KB only (no shell, no MCP servers, no network tools).
 
 To report a security issue, see [SECURITY.md](../SECURITY.md).
