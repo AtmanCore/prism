@@ -1199,6 +1199,44 @@ class TestChatSettingSources:
             assert b"SECRET" not in out
 
 
+class TestEleventhReviewFixes:
+    @pytest.fixture
+    def kb(self, tmp_path):
+        root = (tmp_path / "kb").resolve()
+        root.mkdir()
+        (root / "real.txt").write_text("TOKEN=abc\n")
+        (root / "notes.md").write_text("TOKEN in notes\n")
+        os.symlink(root / "real.txt", root / ".env")
+        os.symlink(root / "real.txt", root / "id_rsa")
+        return root
+
+    @pytest.mark.parametrize("name", [".env", "id_rsa"])
+    def test_secret_named_link_is_refused_when_named(self, srv, kb, name):
+        targets, errors = srv.search_targets([str(kb / name)], [kb])
+        assert not targets and "off limits" in errors[0]
+
+    def test_secret_named_link_is_skipped_in_a_walk(self, srv, kb):
+        found = {path.name for path in srv.search_candidates(kb, kb, [kb])}
+        assert ".env" not in found and "id_rsa" not in found and "notes.md" in found
+
+    def test_git_symlink_leading_outside_is_refused(self, srv, tmp_path):
+        outside = (tmp_path / "outside").resolve()
+        subprocess.check_call(["git", "init", "-q", str(outside)])
+        kb = (tmp_path / "kb2").resolve()
+        (kb / "repo").mkdir(parents=True)
+        os.symlink(outside / ".git", kb / "repo" / ".git")
+        with pytest.raises(srv.GitReadRefused, match="leads outside"):
+            srv.git_read(["log", "-1"], kb / "repo", [kb])
+
+    @pytest.mark.parametrize("name", ["_netrc", ".yarnrc", ".terraform/terraform.tfstate",
+                                      ".claude/settings.local.json"])
+    def test_more_secret_names(self, srv, name):
+        assert srv.is_secret_path(tuple(name.split("/")))
+
+    def test_grep_and_glob_are_denied(self, srv):
+        assert {"Grep", "Glob"} <= set(srv.CHAT_EXTRA_DENY)
+
+
 class TestGitReadRefFormats:
     """A tag can point at a blob, so ref-format atoms that print object content must be refused."""
 

@@ -2621,7 +2621,8 @@ SECRET_FILE_PATTERNS = (
     ".kube/config", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
     "secrets.yml", "secrets.yaml", ".vault-token", ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
     ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
-    ".config/gcloud/**", ".config/doctl/**", ".my.cnf", ".cargo/credentials*", "*.tfrc.json", ".terraformrc",
+    ".config/gcloud/**", ".config/doctl/**", "_netrc", ".yarnrc", ".terraform/**", ".claude/settings.local.json",
+    ".my.cnf", ".cargo/credentials*", "*.tfrc.json", ".terraformrc",
     "*.keytab",
 )
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
@@ -2644,7 +2645,7 @@ SHELL_FILE_READERS = (
 CHAT_EXTRA_DENY = (
     [f"Bash({command}:*)" for command in SHELL_FILE_READERS]
     + [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
-    + ["Bash(gh pr checkout:*)"]
+    + ["Bash(gh pr checkout:*)", "Grep", "Glob"]  # search-files replaces them; they'd walk past secret rules
     # Raw git can't be made safe by matching its text (pathspec globs, --work-tree, -c ...), and Claude Code
     # auto-approves some git reads; the chat reads git only through `server.py git-read`.
     + ["Bash(git:*)"]
@@ -3077,9 +3078,12 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
     """(path, its root) for each requested path inside the roots; a one-line error for every other one."""
     targets, errors = [], []
     for raw in paths or ["."]:
-        path = Path(os.path.expanduser(raw)).resolve()
+        given = Path(os.path.abspath(os.path.expanduser(raw)))  # as named, before symlinks
+        path = given.resolve()
         root = search_root_for(path, roots)
-        if root is None:
+        if is_secret_path_anywhere(given.parts[1:]):  # a link named .env counts, whatever it points at
+            errors.append(f"{raw}: secret files are off limits")
+        elif root is None:
             errors.append(f"{raw}: outside the folders this chat can read")
         elif not path.exists():
             errors.append(f"{raw}: no such file or folder")
@@ -3351,6 +3355,8 @@ def find_git_repo(start: Path, cwd: Path, roots: list[Path]) -> tuple[Path, Path
             break
         dot_git = candidate / ".git"
         if dot_git.is_dir():
+            if search_root_for(dot_git.resolve(), roots) is None:  # a .git symlink to a repo elsewhere
+                raise GitReadRefused(f"{candidate}: its .git leads outside the folders this chat can read")
             return dot_git.resolve(), candidate, False
         if dot_git.is_file():
             git_dir = pointer_git_dir(candidate)
