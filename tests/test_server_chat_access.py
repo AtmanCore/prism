@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shutil
@@ -14,6 +15,20 @@ import pytest
 PROJECT = Path(__file__).resolve().parent.parent
 PR = {"repo": "org/svc-a", "number": 7, "title": "Add retries", "url": "https://github.com/org/svc-a/pull/7",
       "author": "dev", "head_ref": "feat", "base_ref": "main", "files": ["app.py"]}
+
+
+def _rule_matches(rule: str, command: str) -> bool:
+    """Approximates Claude Code's Bash rules: `prefix:*` is a prefix match, otherwise `*` matches anything."""
+    body = rule[len("Bash("):-1]
+    if body.endswith(":*"):
+        return command == body[:-2] or command.startswith(body[:-2] + " ")
+    return fnmatch.fnmatchcase(command, body)
+
+
+def _verdict(srv, command: str) -> str:
+    if any(_rule_matches(r, command) for r in srv.CHAT_EXTRA_DENY + srv.READ_ONLY_DENY if r.startswith("Bash(")):
+        return "deny"
+    return "allow" if any(_rule_matches(r, command) for r in srv.chat_allowed_tools()) else "ask"
 
 
 def _kb(path, **extra):
@@ -149,15 +164,43 @@ class TestRunChatClaudeArgs:
     def test_allows_only_named_read_commands(self, srv):
         allowed = srv.chat_allowed_tools()
         for rule in ("Bash(git log:*)", "Bash(git --git-dir=* show *)", "Bash(gh pr diff:*)", "Bash(gh search:*)",
-                     "Bash(gh issue view:*)", "Bash(cat:*)", "Bash(grep:*)", f"Bash({srv.fetch_repo_command()}:*)"):
+                     "Bash(gh issue view:*)", "Bash(ls:*)", "Bash(wc:*)", "Bash(cd:*)",
+                     f"Bash({srv.fetch_repo_command()}:*)", f"Bash({srv.search_files_command()}:*)"):
             assert rule in allowed
-        for command in ("python", "env", "find", "rg", "sed", "git grep", "git --git-dir=* push", "gh api", "curl"):
-            assert not any(rule.startswith(f"Bash({command}") for rule in allowed)
+        for command in ("python", "env", "find", "rg", "sed", "cat", "head", "tail", "grep", "git grep",
+                        "git --git-dir=* push", "gh api", "curl"):
+            assert not any(rule.startswith(f"Bash({command} ") or rule.startswith(f"Bash({command}:")
+                           for rule in allowed)
 
-    def test_git_dir_writes_and_unsafe_options_are_denied(self, srv):
-        for rule in ("Bash(git --git-dir=* push *)", "Bash(git --git-dir=* config *)", "Bash(git * -c*)",
-                     "Bash(git * --output*)", "Bash(git * --ext-diff*)", "Bash(git --git-dir=* grep *)"):
-            assert rule in srv.CHAT_EXTRA_DENY
+    @pytest.mark.parametrize("reader", ["cat", "head", "tail", "grep", "rg", "cut", "nl", "strings", "awk", "sed"])
+    def test_shell_file_readers_are_denied(self, srv, reader):
+        assert f"Bash({reader}:*)" in srv.CHAT_EXTRA_DENY
+        assert f"Bash({reader}:*)" not in srv.denied_tools()
+
+    @pytest.mark.parametrize("command", [
+        "git blame --contents /kb/.env README.md", "git blame --cont=/kb/.env README.md",
+        "git diff --no-index /kb/.env /dev/null", "git diff --no-i /kb/.env /dev/null",
+        "git diff --outp=x HEAD", "git log --output=/tmp/x", "git log --ext-diff -p", "git diff --ext HEAD",
+        "git log --open-files-in-pager=sh", "git show -Ocat HEAD", "git --git-dir=/x log --exec-path=/y",
+        "git --git-dir=/x log --config-env=a=b", "git log -c core.pager=sh", "git --git-dir=/x push origin main",
+        "git --git-dir=/x config core.sshCommand sh", "git --git-dir=/x grep -n foo HEAD", "git -C /x log",
+        "cat /kb/.e*", "grep -r TOKEN /kb", "head /kb/.env", "python3 -c 1", "env",
+    ])
+    def test_unsafe_commands_are_not_allowed(self, srv, command):
+        assert _verdict(srv, command) != "allow"
+
+    @pytest.mark.parametrize("command", [
+        "git log --oneline -5", "git diff --stat origin/main...HEAD", "git show HEAD:README.md",
+        "git --git-dir=/w/chat-repos/o__r.git show abc:src/app.py",
+        "git --git-dir=/w/x.git ls-tree -r --name-only HEAD",
+        "git blame -L 1,20 app.py", "gh pr diff 3 -R o/r", "ls -R /kb", "wc -l app.py",
+    ])
+    def test_read_commands_are_allowed(self, srv, command):
+        assert _verdict(srv, command) == "allow"
+
+    def test_helpers_are_allowed_exactly(self, srv):
+        assert _verdict(srv, f"{srv.search_files_command()} -i token /kb") == "allow"
+        assert _verdict(srv, f"{srv.fetch_repo_command()} o/r main") == "allow"
 
     @pytest.mark.parametrize("pattern", [".env.local", ".env.production", ".envrc", ".docker/config.json",
                                          ".kube/config", ".gnupg/**", ".config/gcloud/**", ".pgpass", "*.tfstate",
@@ -329,8 +372,12 @@ class TestRunUntil:
         monkeypatch.setattr(subprocess, "Popen", TestRunUntil.real_popen)
         started = time.monotonic()
         with pytest.raises(subprocess.TimeoutExpired):
-            srv.run_until(["sh", "-c", "sleep 30 & sleep 30"], tmp_path, time.monotonic() - 100)
+            srv.run_until(["sh", "-c", "sleep 30 & sleep 30"], tmp_path, time.monotonic() + 1)
         assert time.monotonic() - started < 20
+
+    def test_past_deadline_raises_without_running(self, srv, tmp_path):
+        with pytest.raises(subprocess.TimeoutExpired):
+            srv.run_until(["git", "status"], tmp_path, time.monotonic() - 0.1)
 
     def test_failure_raises_with_stderr(self, srv, monkeypatch, tmp_path):
         monkeypatch.setattr(subprocess, "Popen", TestRunUntil.real_popen)
@@ -354,6 +401,25 @@ class TestPruneChatRepos:
         old, fresh = self._repo(srv, "a__old.git", 15), self._repo(srv, "a__fresh.git", 3)
         assert srv.prune_chat_repos() == ["a__old.git"]
         assert not old.exists() and fresh.exists()
+
+    def test_removes_the_lock_file_of_a_pruned_repo(self, srv):
+        self._repo(srv, "a__old.git", 15)
+        with srv.chat_repo_lock("a__old.git", time.monotonic()):
+            pass
+        assert (srv.CHAT_REPOS_DIR / ".a__old.git.lock").exists()
+        srv.prune_chat_repos()
+        assert not (srv.CHAT_REPOS_DIR / ".a__old.git.lock").exists()
+
+    def test_keeps_a_repo_used_while_waiting_for_its_lock(self, srv, monkeypatch):
+        old = self._repo(srv, "a__old.git", 15)
+        real_lock = srv.chat_repo_lock
+
+        def lock_then_use(name, deadline):
+            (old / srv.CHAT_REPO_USED_MARKER).touch()
+            return real_lock(name, deadline)
+
+        monkeypatch.setattr(srv, "chat_repo_lock", lock_then_use)
+        assert srv.prune_chat_repos() == [] and old.exists()
 
     def test_skips_a_repo_being_fetched(self, srv):
         old = self._repo(srv, "a__old.git", 30)
@@ -444,3 +510,94 @@ class TestResumedChatSeesAccessChanges:
         srv.save_chat(self.KEY, {"sessions": {self.RUN: "old"}, "messages": []})
         srv.chat_turn(self.KEY, self.RUN, "hi")
         assert prompts[0].startswith("[Your read access changed:")
+
+
+class TestSearchFiles:
+    @pytest.fixture
+    def tree(self, srv, tmp_path):
+        kb = tmp_path / "kb"
+        (kb / "docs").mkdir(parents=True)
+        (kb / "docs" / "api.md").write_text("intro\nTOKEN_URL is documented here\n")
+        (kb / ".env").write_text("TOKEN=secret\n")
+        (kb / ".env.example").write_text("TOKEN=changeme\n")
+        (kb / "deploy.pem").write_text("TOKEN pem\n")
+        (kb / ".ssh").mkdir()
+        (kb / ".ssh" / "notes").write_text("TOKEN ssh\n")
+        (kb / ".config" / "gh").mkdir(parents=True)
+        (kb / ".config" / "gh" / "hosts.yml").write_text("TOKEN gh\n")
+        (kb / ".git").mkdir()
+        (kb / ".git" / "config").write_text("TOKEN git\n")
+        (kb / "blob.bin").write_bytes(b"TOKEN\0binary")
+        (kb / "big.md").write_text("TOKEN\n" + "x" * srv.SEARCH_MAX_FILE_BYTES)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "notes.md").write_text("TOKEN outside\n")
+        (kb / "link.md").symlink_to(outside / "notes.md")
+        (kb / "env-link").symlink_to(kb / ".env")
+        return kb, outside
+
+    def _search(self, srv, regex, paths, roots, flags=0):
+        return srv.search_files(__import__("re").compile(regex, flags), paths, roots, time.monotonic() + 30)
+
+    def test_finds_matches_and_skips_secrets_git_binary_big_and_outside_links(self, srv, tree):
+        kb, _ = tree
+        matches, note = self._search(srv, "TOKEN", [str(kb)], [kb.resolve()])
+        assert sorted(matches) == sorted([f"{kb.resolve()}/.env.example:1: TOKEN=changeme",
+                                          f"{kb.resolve()}/docs/api.md:2: TOKEN_URL is documented here"])
+        assert note == ""
+
+    def test_paths_outside_the_roots_are_refused(self, srv, tree):
+        kb, outside = tree
+        matches, note = self._search(srv, "TOKEN", [str(outside), "/"], [kb.resolve()])
+        assert matches == [] and note.count("outside the folders this chat can read") == 2
+
+    def test_a_secret_file_named_directly_is_refused(self, srv, tree):
+        kb, _ = tree
+        matches, note = self._search(srv, "TOKEN", [str(kb / ".env"), str(kb / ".ssh")], [kb.resolve()])
+        assert matches == [] and note.count("secret files are off limits") == 2
+
+    def test_caps_matches_and_line_length(self, srv, tree, monkeypatch):
+        kb, _ = tree
+        (kb / "many.md").write_text(("TOKEN " + "y" * 400 + "\n") * 300)
+        matches, note = self._search(srv, "TOKEN", [str(kb / "many.md")], [kb.resolve()])
+        assert len(matches) == srv.SEARCH_MAX_MATCHES and "stopped at" in note
+        assert all(len(m.split(": ", 1)[1]) == srv.SEARCH_LINE_CHARS for m in matches)
+
+    def test_stops_at_the_deadline(self, srv, tree):
+        kb, _ = tree
+        matches, note = srv.search_files(__import__("re").compile("TOKEN"), [str(kb)], [kb.resolve()],
+                                         time.monotonic() - 1)
+        assert matches == [] and "stopped after" in note
+
+    @pytest.mark.parametrize("parts,secret", [
+        ((".env",), True), (("a", ".env.local"), True), ((".env.example",), False), (("x", "k.pem"), True),
+        ((".ssh", "notes"), True), (("a", ".config", "gh", "hosts.yml"), True), ((".config", "app.yml"), False),
+        (("svc", ".docker", "config.json"), True), (("config.json",), False), (("infra", "prod.tfstate"), True),
+        (("docs", "env.md"), False),
+    ])
+    def test_secret_path_matching(self, srv, parts, secret):
+        assert srv.is_secret_path(parts) is secret
+
+    def test_cli_uses_the_chat_roots_and_cwd(self, srv, tree, monkeypatch, capsys):
+        kb, _ = tree
+        srv.CONFIG["knowledge_bases"] = [_kb(kb)]
+        monkeypatch.chdir(kb)
+        assert srv.search_files_cli(["-i", "token_url"]) == 0
+        assert capsys.readouterr().out == f"{kb.resolve()}/docs/api.md:2: TOKEN_URL is documented here\n"
+
+    def test_cli_cwd_outside_the_roots_is_refused(self, srv, tree, monkeypatch, capsys):
+        _, outside = tree
+        monkeypatch.chdir(outside)
+        assert srv.search_files_cli(["TOKEN"]) == 1
+        out = capsys.readouterr()
+        assert out.out == "no matches\n" and "outside the folders this chat can read" in out.err
+
+    @pytest.mark.parametrize("args,message", [([], "usage:"), (["-i"], "usage:"), (["("], "not a valid regex")])
+    def test_cli_bad_arguments(self, srv, capsys, args, message):
+        assert srv.search_files_cli(args) == 2
+        assert message in capsys.readouterr().err
+
+    def test_prompt_points_to_read_search_and_git(self, srv):
+        text = srv.chat_access_section(PR)
+        assert "the Read tool" in text and f"{srv.search_files_command()} [-i] <regex>" in text
+        assert "show <commit>:<file>" in text and "Not cat, grep, head or tail" in text

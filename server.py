@@ -2622,15 +2622,17 @@ GIT_READ_SUBCOMMANDS = ("log", "show", "diff", "ls-tree", "ls-files", "status", 
                         "show-ref", "for-each-ref", "merge-base")
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
-# No find (-exec), rg (--pre), sed, sort (-o), python or env: each can run programs or write files.
-SHELL_READ_COMMANDS = ("cd", "ls", "cat", "head", "tail", "wc", "grep")
+# Files are read with the Read tool, which is path-scoped and honours the secret rules; shell readers such as
+# cat or grep -r are not (a glob or a recursive search reaches .env). find, rg, sed, python and env can run programs.
+SHELL_READ_COMMANDS = ("cd", "ls", "wc")
 # `git --git-dir=* log *` would also match `git --git-dir=x push ... log`, so these are denied explicitly.
 GIT_WRITE_SUBCOMMANDS = ("push", "fetch", "pull", "commit", "reset", "checkout", "switch", "branch", "tag", "config",
                          "remote", "gc", "update-ref", "worktree", "clone", "submodule", "rm", "mv", "add", "apply",
                          "am", "merge", "rebase", "cherry-pick", "revert", "clean", "stash", "restore", "notes",
                          "replace", "prune", "repack", "filter-branch", "grep")
-# Options that make an allowed git read write a file or run a program.
-GIT_UNSAFE_OPTIONS = ("-c", "--config-env", "--exec-path", "--output", "-O", "--open-files-in-pager", "--ext-diff")
+# Options that make an allowed git read write a file, run a program or read a file outside git (blame
+# --contents, diff --no-index). Prefixes, because git accepts any unambiguous abbreviation (--outp=x).
+GIT_UNSAFE_OPTIONS = ("-c", "-O", "--con", "--no-i", "--exec", "--out", "--open", "--ext")
 
 
 def git_dir_rules(subcommands: tuple[str, ...]) -> list[str]:
@@ -2640,8 +2642,16 @@ def git_dir_rules(subcommands: tuple[str, ...]) -> list[str]:
 
 # Only for the chat, which can read beyond the PR checkout. "//" anchors a rule at the filesystem root,
 # so each one covers KBs, clones and chat.read_dirs alike, and Claude Code applies it to simple shell reads.
+# Claude Code runs some of these by itself inside the chat's folders, allow-list or not, and a glob such as
+# `cat kb/.e*` or a `grep -r` walks past the secret rules. So every command that prints file contents is denied.
+SHELL_FILE_READERS = (
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack", "cut", "nl", "strings", "tac", "rev",
+    "od", "hexdump", "xxd", "base64", "fold", "paste", "column", "uniq", "tr", "sort", "awk", "sed", "diff",
+    "cmp", "comm", "find", "more", "less", "bat", "jq", "yq", "zcat", "gzcat", "bzcat", "xzcat", "zgrep",
+)
 CHAT_EXTRA_DENY = (
-    [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
+    [f"Bash({command}:*)" for command in SHELL_FILE_READERS]
+    + [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
     + ["Bash(gh pr checkout:*)"]
     + git_dir_rules(GIT_WRITE_SUBCOMMANDS)
     + [f"Bash(git * {option}*)" for option in GIT_UNSAFE_OPTIONS]
@@ -2653,10 +2663,10 @@ _WARNED_READ_DIRS: set[str] = set()
 
 
 def chat_allowed_tools() -> list[str]:
-    """The only commands the chat may run: git, gh and shell reads, and fetch-repo. Anything else is denied."""
+    """The only commands the chat may run: git, gh and listing reads, fetch-repo and search-files."""
     git_rules = [f"Bash(git {sub}:*)" for sub in GIT_READ_SUBCOMMANDS] + git_dir_rules(GIT_READ_SUBCOMMANDS)
     return (git_rules + [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS]
-            + [f"Bash({fetch_repo_command()}:*)"])
+            + [f"Bash({fetch_repo_command()}:*)", f"Bash({search_files_command()}:*)"])
 
 
 def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
@@ -2776,12 +2786,15 @@ def chat_access_section(pr: dict) -> str:
         "`git --git-dir=<path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: files download on "
         "demand. Abbreviated SHAs can't be fetched. Never clone or fetch anywhere else.",
         "",
-        "Commands you can run (everything else is denied, so don't try):",
-        "- git reads: `git " + "|".join(GIT_READ_SUBCOMMANDS) + "`, in the current directory or as "
-        "`git --git-dir=<path> <subcommand>` for a bare clone. No `git -C`, `-c`, `--output` or `git grep`.",
-        "- gh reads: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
-        "- shell reads: " + ", ".join(f"`{c}`" for c in SHELL_READ_COMMANDS) + " (`grep -rn` to search a folder, "
-        "`ls -R` to list one). No find, rg, sed, python, env or scripts.",
+        "How to read (everything else is denied, so don't try):",
+        "- Files in these folders: the Read tool. List folders with `ls` (`ls -R`), count with `wc`, `cd` into them.",
+        f"- Search file contents: `{search_files_command()} [-i] <regex> [path ...]` (Python regex; default path "
+        "is the current directory). It searches only these folders, skips secrets, `.git`, binary and big files, "
+        f"and stops at {SEARCH_MAX_MATCHES} matches. Not cat, grep, head or tail: they're denied.",
+        "- Git: `git " + "|".join(GIT_READ_SUBCOMMANDS) + "`, in the current directory or as "
+        "`git --git-dir=<path> <subcommand>` for a bare clone (other repos: `show <commit>:<file>`, `log`, "
+        "`ls-tree`). No `git -C`, `-c`, `--output`, `--contents`, `--no-index` or `git grep`.",
+        "- GitHub: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
         "",
         "Rules for these:",
         "- Never read secrets: `.env` files (`.env.example` is fine), private keys (`*.pem`, `*.key`, `id_rsa*`, "
@@ -2837,10 +2850,13 @@ def chat_fetch_timeout() -> int:
 
 def run_until(cmd: list[str], cwd: Path | None, deadline: float) -> str:
     """Run `cmd` in its own process group; on reaching `deadline` the whole group is stopped."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(cmd, 0)
     proc = subprocess.Popen(cmd, cwd=cwd, env=child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     try:
-        out, err = proc.communicate(timeout=max(5, deadline - time.monotonic()))
+        out, err = proc.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
         stop_process(proc)
         raise
@@ -2913,16 +2929,26 @@ def fetch_repo_for_chat(repo: str, ref: str | None = None) -> tuple[Path, str | 
     return dest, sha
 
 
+def chat_repo_unused(dest: Path, max_age_sec: float) -> bool:
+    marker = dest / CHAT_REPO_USED_MARKER
+    try:
+        return time.time() - (marker if marker.exists() else dest).stat().st_mtime >= max_age_sec
+    except FileNotFoundError:
+        return False
+
+
 def prune_chat_repos(max_age_sec: float = CHAT_REPO_MAX_AGE_SEC) -> list[str]:
     """Delete fetched chat repos nobody used for `max_age_sec`. A repo being fetched right now is skipped."""
     removed: list[str] = []
     for dest in sorted(CHAT_REPOS_DIR.glob("*.git")) if CHAT_REPOS_DIR.is_dir() else []:
-        marker = dest / CHAT_REPO_USED_MARKER
-        if time.time() - (marker if marker.exists() else dest).stat().st_mtime < max_age_sec:
+        if not chat_repo_unused(dest, max_age_sec):
             continue
         try:
             with chat_repo_lock(dest.name, time.monotonic()):
+                if not chat_repo_unused(dest, max_age_sec):  # a fetch used it while we waited for the lock
+                    continue
                 shutil.rmtree(dest, ignore_errors=True)
+                (CHAT_REPOS_DIR / f".{dest.name}.lock").unlink(missing_ok=True)
         except subprocess.TimeoutExpired:
             continue
         removed.append(dest.name)
@@ -2957,6 +2983,125 @@ def fetch_repo_cli(args: list[str]) -> int:
     for read in (f"log --oneline -20 {target}", f"ls-tree -r --name-only {target}", f"show {target}:<file>"):
         print(f"  {git} {read}")
     return 0
+
+
+SEARCH_MAX_MATCHES = 200
+SEARCH_LINE_CHARS = 300
+SEARCH_MAX_FILE_BYTES = 1_000_000
+SEARCH_BUDGET_SEC = 60  # well under the Bash tool's 2-minute default
+
+
+def search_files_command() -> str:
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'server.py'))} search-files"
+
+
+def is_secret_path(parts: tuple[str, ...]) -> bool:
+    """Whether a path (as parts relative to a search root) matches SECRET_FILE_PATTERNS.
+    `dir/**` patterns match the folder anywhere in the path; the others must match the path's end."""
+    for pattern in SECRET_FILE_PATTERNS:
+        is_dir_pattern = pattern.endswith("/**")
+        base = pattern[:-3] if is_dir_pattern else pattern
+        width = base.count("/") + 1
+        for start in range(len(parts) - width + 1):
+            end = start + width
+            if (is_dir_pattern or end == len(parts)) and fnmatch.fnmatchcase("/".join(parts[start:end]), base):
+                return True
+    return False
+
+
+def skip_search_dir(name: str) -> bool:
+    return name == ".git" or name.endswith(".git")  # bare clones: read those with git
+
+
+def search_root_for(path: Path, roots: list[Path]) -> Path | None:
+    return next((root for root in roots if path == root or path.is_relative_to(root)), None)
+
+
+def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """(path, its root) for each requested path inside the roots; a one-line error for every other one."""
+    targets, errors = [], []
+    for raw in paths or ["."]:
+        path = Path(os.path.expanduser(raw)).resolve()
+        root = search_root_for(path, roots)
+        if root is None:
+            errors.append(f"{raw}: outside the folders this chat can read")
+        elif not path.exists():
+            errors.append(f"{raw}: no such file or folder")
+        elif path != root and is_secret_path(path.relative_to(root).parts):
+            errors.append(f"{raw}: secret files are off limits")
+        else:
+            targets.append((path, root))
+    return targets, errors
+
+
+def search_candidates(target: Path, root: Path, roots: list[Path]):
+    """Files under `target` worth searching: inside the roots after symlinks, not secret, not .git."""
+    if target.is_file():
+        yield target
+        return
+    for folder, dirs, files in os.walk(target):
+        here = Path(folder)
+        dirs[:] = sorted(d for d in dirs if not skip_search_dir(d)
+                         and not is_secret_path((here / d).relative_to(root).parts))
+        for name in sorted(files):
+            path = here / name
+            real = path.resolve()
+            real_root = search_root_for(real, roots)
+            if real_root is None or is_secret_path(path.relative_to(root).parts) \
+                    or is_secret_path(real.relative_to(real_root).parts):
+                continue
+            yield path
+
+
+def search_file(path: Path, pattern: re.Pattern) -> list[str]:
+    try:
+        if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
+            return []
+        data = path.read_bytes()
+    except OSError:
+        return []
+    if b"\0" in data[:8192]:
+        return []
+    text = data.decode("utf-8", errors="replace")
+    return [f"{path}:{number}: {line[:SEARCH_LINE_CHARS]}"
+            for number, line in enumerate(text.splitlines(), 1) if pattern.search(line)]
+
+
+def search_files(pattern: re.Pattern, paths: list[str], roots: list[Path], deadline: float) -> tuple[list[str], str]:
+    """Matching lines (capped) in the chat's readable folders, and a note on errors or why the search stopped."""
+    targets, errors = search_targets(paths, roots)
+    matches: list[str] = []
+    for target, root in targets:
+        for path in search_candidates(target, root, roots):
+            if time.monotonic() >= deadline:
+                return matches, f"stopped after {SEARCH_BUDGET_SEC}s: narrow the path or pattern"
+            matches += search_file(path, pattern)
+            if len(matches) >= SEARCH_MAX_MATCHES:
+                return matches[:SEARCH_MAX_MATCHES], f"stopped at {SEARCH_MAX_MATCHES} matches: narrow the search"
+    return matches, "; ".join(errors)
+
+
+def search_files_cli(args: list[str]) -> int:
+    """`server.py search-files [-i] <regex> [path ...]`: the chat agent's way to search file contents."""
+    flags = re.IGNORECASE if args[:1] == ["-i"] else 0
+    args = args[1:] if flags else args
+    if not args:
+        print("usage: server.py search-files [-i] <regex> [path ...]", file=sys.stderr)
+        return 2
+    try:
+        pattern = re.compile(args[0], flags)
+    except re.error as exc:
+        print(f"error: not a valid regex: {exc}", file=sys.stderr)
+        return 2
+    roots = [Path(d).resolve() for d in chat_add_dirs()]
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)  # a pathological regex can't outlive the budget either
+    signal.alarm(SEARCH_BUDGET_SEC + 5)
+    matches, note = search_files(pattern, args[1:], roots, time.monotonic() + SEARCH_BUDGET_SEC)
+    signal.alarm(0)
+    print("\n".join(matches) if matches else "no matches")
+    if note:
+        print(f"note: {note}", file=sys.stderr)
+    return 0 if matches or not note else 1
 
 
 def run_chat_claude(wt: Path, prompt: str, session: str | None, fork: bool = False) -> dict | None:
@@ -3647,4 +3792,6 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["fetch-repo"]:
         sys.exit(fetch_repo_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["search-files"]:
+        sys.exit(search_files_cli(sys.argv[2:]))
     main()
