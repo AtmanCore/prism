@@ -204,7 +204,7 @@ class TestRunChatClaudeArgs:
         denied = cmd[cmd.index("--disallowedTools") + 1:cmd.index("--add-dir")]
         for rule in ("Write", "Edit", "Bash(gh api:*)", "Bash(gh repo:*)", "Bash(git push:*)",
                      "Bash(gh pr comment:*)", "Bash(git -C:*)", "Bash(curl:*)", "Bash(gh pr checkout:*)",
-                     "Read(//**/.env*)", "Read(//**/*.pem)", "Read(//**/id_rsa*)", "Read(//**/credentials*.json)"):
+                     "Read(//**/.env*)", "Read(//**/*.pem)", "Read(//**/id_rsa*)", "Read(//**/*credentials*.json)"):
             assert rule in denied
 
     def test_reviews_keep_their_own_deny_list(self, srv):
@@ -1106,6 +1106,32 @@ class TestGitReadFolderRevPaths:
         out, _, code, err = srv.git_read(args, work, roots)
         assert code == 0, err
         assert expected in out and b"SECRET" not in out
+
+
+class TestLateReviewFixes:
+    @pytest.mark.parametrize("name", ["application_default_credentials.json", "gcp-credentials.json",
+                                      "my_credentials.json", ".my.cnf", ".cargo/credentials.toml", "cli.tfrc.json",
+                                      ".terraformrc", "svc.keytab"])
+    def test_more_credential_names_are_secret(self, srv, name):
+        assert srv.is_secret_path(tuple(name.split("/")))
+
+    @pytest.mark.parametrize("name", ["credentials.md", "my.cnf.example", "cargo.toml", "terraform.tf"])
+    def test_similar_ordinary_names_stay_readable(self, srv, name):
+        assert not srv.is_secret_path(tuple(name.split("/")))
+
+    def test_bare_shortlog_reads_head(self, srv, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        (work / "a.txt").write_text("a\n")
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(["git", "-C", str(work), "-c", "user.name=Ada", "-c", "user.email=a@a", "-c",
+                               "commit.gpgsign=false", "add", "-A"])
+        subprocess.check_call(["git", "-C", str(work), "-c", "user.name=Ada", "-c", "user.email=a@a", "-c",
+                               "commit.gpgsign=false", "commit", "-qm", "one"])
+        out, _, code, err = srv.git_read(["shortlog", "-sn"], work, [kb])
+        assert code == 0, err
+        assert b"Ada" in out
 
 
 class TestGitReadRefFormats:

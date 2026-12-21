@@ -2616,12 +2616,13 @@ SESSION_UNUSABLE_RE = re.compile(r"No conversation found|prompt is too long|cont
 SECRET_FILE_PATTERNS = (
     ".env*", "*.env", "*.env.*", "*.secret", "*.secrets", "kubeconfig*", "*.kubeconfig", "*.pkcs12",
     "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
-    "id_ed25519*", "credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
+    "id_ed25519*", "*credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
     ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
     ".kube/config", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
     "secrets.yml", "secrets.yaml", ".vault-token", ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
     ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
-    ".config/gcloud/**", ".config/doctl/**",
+    ".config/gcloud/**", ".config/doctl/**", ".my.cnf", ".cargo/credentials*", "*.tfrc.json", ".terraformrc",
+    "*.keytab",
 )
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
@@ -3203,7 +3204,8 @@ GIT_READ_SPECS = {
                           args="patterns", prefix=("--list",)),
     "tag": GitReadSpec(set(), {"-n", "--sort", "--format", "--contains", "--merged", "--no-merged", "--points-at"},
                        args="patterns", prefix=("--list",), separate={"--sort", "--points-at"}),
-    "shortlog": GitReadSpec({"-s", "--summary", "-n", "--numbered", "-e", "--email", "--no-merges", "--all"},
+    "shortlog": GitReadSpec({"-s", "--summary", "-n", "--numbered", "-e", "--email", "--no-merges", "--all",
+                             "-sn", "-ns", "-sne", "-nse"},
                             {"--since", "--after", "--until", "--before", "--author"}, pathspec=True),
     "show-ref": GitReadSpec({"--heads", "--tags", "--head", "-d", "--dereference", "-s", "--hash", "--abbrev"},
                             {"--abbrev", "--hash"}, args="patterns"),
@@ -3462,6 +3464,8 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
                 raise GitReadRefused(f"{pattern}: not a ref pattern")
         if paths:
             raise GitReadRefused(f"{subcommand} takes no paths")
+    if subcommand == "shortlog" and not positional:
+        positional = ["HEAD"]  # with no revision, shortlog reads a log from stdin, which is closed
     blob_diff = False
     if spec.args != "patterns":
         for rev in positional:
