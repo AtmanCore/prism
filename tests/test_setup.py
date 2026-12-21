@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -294,3 +295,129 @@ class TestSaveConfigInPlace:
         setup_mod.save_config({"a": 1})
         after = setup_mod.CONFIG_FILE.stat()
         assert (after.st_ino, stat.S_IMODE(after.st_mode)) == (before.st_ino, 0o644)
+
+
+class TestRepoMounts:
+    """setup_repos mounts local repos (Docker) or lists them (native) for the agent chat's chat.read_dirs."""
+
+    @pytest.fixture
+    def picks(self, setup_mod, monkeypatch, answers):
+        answers()
+        state = {"found": [], "pick": [], "seen": []}
+
+        def pick_many(title, options, selected):
+            state["seen"].append((options, selected))
+            return state["pick"]
+
+        monkeypatch.setattr(setup_mod, "find_git_repos", lambda: list(state["found"]))
+        monkeypatch.setattr(setup_mod, "pick_many", pick_many)
+        return state
+
+    def repo(self, base, name):
+        path = base / name
+        (path / ".git").mkdir(parents=True)
+        return path
+
+    def config(self, setup_mod):
+        return json.loads(setup_mod.CONFIG_FILE.read_text())
+
+    def test_docker_mounts_repos_and_keeps_kb_mounts_and_other_read_dirs(self, setup_mod, picks, home):
+        kb = home / "team-kb"
+        kb.mkdir()
+        setup_mod.write_override([kb], [])
+        setup_mod.save_config({"chat": {"read_dirs": ["/home/prism/src/manual"]}})
+        api, lib = self.repo(home / "code", "api"), self.repo(home / "work", "api")
+        picks.update(found=[api, lib], pick=[0, 1])
+        setup_mod.setup_repos("docker")
+        assert setup_mod.current_repo_mounts() == {str(api): "/home/prism/repos/api",
+                                                   str(lib): "/home/prism/repos/api-2"}
+        assert setup_mod.current_kb_mounts() == {str(kb): "/home/prism/kb/team-kb"}
+        assert self.config(setup_mod)["chat"]["read_dirs"] == [
+            "/home/prism/src/manual", "/home/prism/repos/api", "/home/prism/repos/api-2"]
+
+        picks.update(found=[api, lib], pick=[1])
+        setup_mod.setup_repos("docker")
+        assert picks["seen"][1][1] == {0, 1}
+        assert setup_mod.current_repo_mounts() == {str(lib): "/home/prism/repos/api"}
+        assert self.config(setup_mod)["chat"]["read_dirs"] == ["/home/prism/src/manual", "/home/prism/repos/api"]
+
+        picks.update(found=[], pick=[])
+        setup_mod.setup_repos("docker")
+        assert setup_mod.current_repo_mounts() == {}
+        assert setup_mod.current_kb_mounts() == {str(kb): "/home/prism/kb/team-kb"}
+        assert self.config(setup_mod)["chat"]["read_dirs"] == ["/home/prism/src/manual"]
+
+    def test_kb_setup_keeps_repo_mounts(self, setup_mod, home, monkeypatch, answers):
+        answers()
+        api = self.repo(home, "api")
+        setup_mod.write_override([], [api])
+        monkeypatch.setattr(setup_mod, "find_kb_folders", lambda: [])
+        setup_mod.setup_kbs("docker")
+        assert setup_mod.current_repo_mounts() == {str(api): "/home/prism/repos/api"}
+
+    def test_last_mount_removed_deletes_the_file(self, setup_mod, home):
+        setup_mod.write_override([], [self.repo(home, "api")])
+        assert setup_mod.OVERRIDE_FILE.exists()
+        assert setup_mod.write_override([], []) == []
+        assert not setup_mod.OVERRIDE_FILE.exists()
+
+    def test_old_kb_only_override_counts_as_ours(self, setup_mod):
+        setup_mod.OVERRIDE_FILE.write_text("# Written by ./setup.sh kb: your knowledge-base folders.\nservices:\n")
+        assert setup_mod.override_is_ours()
+
+    def test_native_lists_host_paths(self, setup_mod, picks, home):
+        api = self.repo(home / "code", "api")
+        setup_mod.save_config({"chat": {"read_dirs": [str(home / "notes")]}})
+        (home / "notes").mkdir()
+        picks.update(found=[api], pick=[0, 1])
+        setup_mod.setup_repos("native")
+        assert picks["seen"][0] == (["~/notes", "~/code/api"], {0})
+        assert self.config(setup_mod)["chat"]["read_dirs"] == [str(home / "notes"), str(api)]
+        assert not setup_mod.OVERRIDE_FILE.exists()
+
+    def test_typed_paths_that_the_chat_would_refuse_are_skipped(self, setup_mod, picks, answers, home):
+        hidden = home / ".config" / "x"
+        hidden.mkdir(parents=True)
+        good = self.repo(home, "good")
+        answers("y", str(home), "y", str(hidden), "y", str(home / "missing"), "y", str(good), "")
+        setup_mod.setup_repos("native")
+        assert self.config(setup_mod)["chat"]["read_dirs"] == [str(good)]
+
+    @pytest.mark.parametrize("make,problem", [
+        (lambda home, root: home, "home folder"), (lambda home, root: home.parent, "home folder"),
+        (lambda home, root: home / ".ssh", "hidden"), (lambda home, root: root, "PRism"),
+    ])
+    def test_repo_folder_problem(self, setup_mod, home, make, problem):
+        assert problem in setup_mod.repo_folder_problem(make(home, setup_mod.ROOT.resolve()))
+
+    def test_ordinary_repo_has_no_problem(self, setup_mod, home):
+        assert setup_mod.repo_folder_problem(home / "code" / "api") is None
+
+    def test_foreign_override_is_left_alone(self, setup_mod, picks):
+        setup_mod.OVERRIDE_FILE.write_text("services:\n  prism:\n    environment:\n      X: 1\n")
+        setup_mod.setup_repos("docker")
+        assert "X: 1" in setup_mod.OVERRIDE_FILE.read_text() and picks["seen"] == []
+
+    def test_broken_config_is_not_overwritten(self, setup_mod, picks):
+        setup_mod.CONFIG_FILE.write_text("{broken")
+        setup_mod.setup_repos("native")
+        assert setup_mod.CONFIG_FILE.read_text() == "{broken"
+
+
+class TestFindGitRepos:
+    def test_finds_repos_newest_first_without_descending(self, setup_mod, home):
+        old, new = home / "a" / "old", home / "b" / "new"
+        for repo in (old, new):
+            (repo / ".git").mkdir(parents=True)
+        (old / "vendor" / "inner" / ".git").mkdir(parents=True)
+        (home / "wt").mkdir()
+        (home / "wt" / ".git").write_text("gitdir: /x\n")
+        (home / ".hidden" / "r" / ".git").mkdir(parents=True)
+        os.utime(old / ".git", (1, 1))
+        found = setup_mod.find_git_repos()
+        assert found[0] in (new, home / "wt") and old == found[-1]
+        assert set(found) == {old, new, home / "wt"}
+
+    def test_stops_when_out_of_time(self, setup_mod, home):
+        (home / "a" / ".git").mkdir(parents=True)
+        assert setup_mod.find_git_repos(budget_sec=-1) == []

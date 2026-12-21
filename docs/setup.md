@@ -53,7 +53,7 @@ The helper does steps 1–4 below with you. For each service it opens the right 
 **Generate** or **Approve**, paste once into a hidden prompt, and it tests the token before saving it
 to `.env`. For Claude it runs `claude setup-token` and picks the token up by itself. Tokens are never
 printed. Run `./setup.sh --check` any time to re-test what's saved, or `./setup.sh github`,
-`./setup.sh claude`, `./setup.sh atlassian` or `./setup.sh kb` (mount knowledge-base folders) to redo one part.
+`./setup.sh claude`, `./setup.sh atlassian` or `./setup.sh kb` (mount knowledge-base folders) or `./setup.sh repos` (local repos the agent chat may read) to redo one part.
 
 If your org uses SAML SSO, authorize the new token for it (see [step 2](#2-github-one-token)), or
 your org's PRs won't show up.
@@ -164,6 +164,19 @@ It writes `docker-compose.override.yml` (gitignored; compose loads it automatica
 folder read-only under `/home/prism/kb/<folder>`. In the UI, go to **Knowledge bases → Add →
 Browse…**: it opens at `~/kb`, where your folders are. A `refresh_command` runs inside the container, so it can only use tools in the
 image.
+
+### 7. Local repos for the agent chat (optional)
+
+"Ask the agent" can read other repos on your computer, read-only. Run:
+
+```sh
+./setup.sh repos       # finds git repos in your home folder; tick the ones the chat may read
+docker compose up -d
+```
+
+It mounts each repo read-only under `/home/prism/repos/<name>` (in the same `docker-compose.override.yml`)
+and adds those paths to `chat.read_dirs` in `config.json`. Run it again to change the list; unticking a repo
+unmounts it. Natively it just writes the repos' paths to `chat.read_dirs`; restart PRism after.
 
 ### Day to day
 

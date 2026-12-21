@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Get the GitHub, Claude, Jira and Confluence credentials into .env (gitignored), with browser help.
-#   ./setup.sh            everything      ./setup.sh github|claude|atlassian|kb    one part
+#   ./setup.sh            everything      ./setup.sh github|claude|atlassian|kb|repos    one part
 #   ./setup.sh --check    test what's already in .env, change nothing
 set -euo pipefail
 cd "$(dirname "$0")"

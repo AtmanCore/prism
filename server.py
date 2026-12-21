@@ -2921,8 +2921,8 @@ def chat_access_section(pr: dict) -> str:
         lines.append(
             "- You run inside PRism's Docker container. Folders on the reviewer's computer (`/Users/...`, "
             "`/home/...`, `C:\\...`) don't exist here. Say so plainly and suggest mounting the folder: "
-            "`./setup.sh kb` for a knowledge base, or a volume in docker-compose.override.yml plus "
-            "`chat.read_dirs` for anything else, then restart the container.")
+            "`./setup.sh kb` for a knowledge base, or `./setup.sh repos` for another local repo (it mounts it "
+            "and adds it to `chat.read_dirs`), then `docker compose up -d`.")
     return "\n".join(lines)
 
 
@@ -3776,6 +3776,8 @@ def git_read(args: list[str], cwd: Path, roots: list[Path]) -> tuple[bytes, bool
     base = ["git", f"--git-dir={git_dir}", *([f"--work-tree={work_tree}"] if work_tree else [])]
     for setting in GIT_READ_CONFIG + (GIT_READ_FETCH_CONFIG if prism_made else GIT_READ_LOCAL_CONFIG):
         base += ["-c", setting]
+    if not prism_made:  # a repo mounted into Docker can belong to another uid; git would call it "dubious"
+        base += ["-c", f"safe.directory={work_tree or git_dir}"]
     deadline = time.monotonic() + GIT_READ_BUDGET_SEC
     base += filter_overrides(base, env, deadline)
     command = build_git_read(args[0], args[1:], base, env, deadline)

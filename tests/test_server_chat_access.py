@@ -332,7 +332,7 @@ class TestChatAccessSection:
         assert "Docker container" not in srv.chat_access_section(PR)
         monkeypatch.setattr(srv, "IN_DOCKER", True)
         text = srv.chat_access_section(PR)
-        assert "Docker container" in text and "./setup.sh kb" in text and "docker-compose.override.yml" in text
+        assert "Docker container" in text and "./setup.sh kb" in text and "./setup.sh repos" in text
 
     def test_chat_prompt_includes_the_section(self, srv):
         (srv.ROOT / "prompts").mkdir()
@@ -1260,6 +1260,24 @@ class TestFourteenthReviewChecks:
     @pytest.mark.parametrize("name", ["config", "src/config", "docs/git/config.md"])
     def test_ordinary_config_names_stay_readable(self, srv, name):
         assert not srv.is_secret_path(tuple(name.split("/")))
+
+
+class TestGitReadSafeDirectory:
+    def test_local_repos_are_marked_safe_for_git(self, srv, tmp_path, monkeypatch):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        seen = []
+        real = srv.run_capped
+
+        def spy(cmd, *args, **kwargs):
+            seen.append(cmd)
+            return real(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(srv, "run_capped", spy)
+        srv.git_read(["status"], work, [kb])
+        assert any(f"safe.directory={work}" in cmd for cmd in seen)
 
 
 class TestGitReadRefFormats:

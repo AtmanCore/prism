@@ -109,7 +109,7 @@ The **Ask the agent** tab on a PR (or **Ask the agent about F3** on a finding) o
   - Listing: `server.py list-dir [-R] [-a] [path ...]`. Search: `server.py search-files [-i] <regex> [path ...]`.
   - Git: only `server.py git-read [--repo <path>] <subcommand> ...`, for example `git-read --repo workspace/chat-repos/<owner>__<name>.git show <commit>:<file>`. Raw `git`, `ls`, `cd`, `cat`, `grep`, `echo` and the like are denied.
   - Secret files' contents never appear. Their names are left out of `git-read`, `list-dir` and `search-files` output, `git-read log` skips commits that only touch secret files, and a Read-tool denial names a file only when the agent asked for that file. It writes nothing: no comments, reviews, pushes or edits.
-  - Asked for a folder it can't read, it says how to add it (attach a KB, or `chat.read_dirs` and restart). In Docker, mount the folder first.
+  - Asked for a folder it can't read, it says how to add it (attach a KB, or `chat.read_dirs` and restart). In Docker, mount the folder first: `./setup.sh repos` does that for local repos.
   - The full rules, limits and the secret-file list are in [Safety](safety.md#the-agent-chat).
 - **Failures are one line.** Not found, no access (private repo, token missing the `repo` scope, organization SSO not authorized), rate limit, or a fetch that timed out.
 
