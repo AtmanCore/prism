@@ -108,6 +108,7 @@ The **Ask the agent** tab on a PR (or **Ask the agent about F3** on a finding) o
 - **Decisions survive re-reviews.** Applied decisions go to `data/reports/<pr>/decisions.json` as one-liners (about 30 tokens each), and the next review gets them in its prompt. When the reviewer raises the same issue again, the service re-applies your decision itself. If the code changed so your reason no longer holds, the finding comes back marked **Reopened**.
 - **Chats stay out of future reviews.** The full transcript is kept in `data/reports/<pr>/chat.json` for you to reread, but it's never sent to a review. Within one report, replies resume the same `claude` session, so each message only sends what you typed. When a review finishes, PRism compacts a copy of its session (cheap then, while Claude's prompt cache is still warm) and the chat starts from that, so the agent remembers the code it read and why it ruled things out, whenever you open the chat. Compaction runs in the background after the review shows as done; if you open the chat before it finishes, the first reply waits up to 45 seconds for it, then starts from the report. If the PR has new commits, or `compact_after_review` is `false`, the chat starts from the report alone. Compaction costs one short summary per review, logged as `cost_usd` in the run's `session.json`. Each chat reply's cost is in `chat.json`.
 - **Re-review only when it helps.** Once the discussion wraps up, the agent says once whether running the review again is worth it. Usually it isn't, because decisions already apply. If it is, you get a **Re-run review** button.
+- **Dictate instead of typing.** Click the mic next to **Send to agent** and speak: the words are added after what you typed. While recording, **Esc** discards the dictated words. Click the mic again to stop, or just start typing: the words stay. The browser may also stop by itself after a silence; click the mic to carry on. Nothing is sent until you send it. The mic only shows in browsers with speech recognition (Chrome, Edge, Safari; not Firefox). The browser may send the audio to its own speech service, see [Safety](safety.md).
 
 It runs as your logged-in Claude Code account and default model, the same as reviews. Set `claude.chat_model` to override the model.
 
@@ -164,7 +165,7 @@ PRism itself needs only Python's standard library. The tests and linter are dev-
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest          # no network, no real gh/claude calls
+.venv/bin/pytest          # no network, no real gh/claude calls; the UI tests need node and are skipped without it
 .venv/bin/ruff check .
 ```
 

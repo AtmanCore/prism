@@ -63,7 +63,7 @@ const AC_LOZ = { covered: "green", partial: "yellow", missing: "red", contradict
 const state = {
   prs: [], meta: {}, view: "todo", layout: localGet("layout") || "list", sort: localGet("sort") || "severity",
   q: "", detail: null, run: null, tab: "findings", sevFilter: new Set(), srcFilter: null, runId: null, pinned: false, liveLog: null,
-  selected: new Set(), modal: null, chat: null, chatBusy: false, chatDraft: "",
+  selected: new Set(), modal: null, chat: null, chatBusy: false, chatDraft: "", chatDraftPr: null, sendingPr: null,
 };
 
 function localGet(k) { try { return localStorage.getItem("prr." + k); } catch { return null; } }
@@ -513,7 +513,9 @@ function renderDetail() {
   const meta = f?.meta || {};
   const box = $("#chatInput");
   const boxFocused = box && document.activeElement === box;
-  if (box && !box.disabled) state.chatDraft = box.value;  // disabled while sending: the draft was set on purpose
+  const micFocused = document.activeElement?.id === "chatMic";
+  if (state.chatDraftPr !== pr.key) { endVoice(); state.chatDraft = ""; state.chatDraftPr = pr.key; }  // the box may still be another PR's
+  else if (box && !box.disabled) state.chatDraft = box.value;  // disabled while sending: the draft was set on purpose
   $("#main").innerHTML = `
     <div class="breadcrumbs"><a href="#/">PRism</a><span>/</span><a href="#/view/repo:${encodeURIComponent(pr.repo)}">${esc(repoShort(pr))}</a><span>/</span><span>${prIcon}</span><a href="${esc(pr.url)}" target="_blank" rel="noopener">#${pr.number}</a></div>
     <div class="issue-grid">
@@ -571,9 +573,12 @@ function renderDetail() {
   if (state.tab === "discuss") {
     const input = $("#chatInput");
     if (input) { input.value = state.chatDraft; if (boxFocused) input.focus(); }
+    if (micFocused) $("#chatMic")?.focus();
     const log = $("#chatLog");
     if (log) log.scrollTop = log.scrollHeight;
   }
+  if (!$("#chatInput:enabled")) endVoice();
+  drawVoice();
   renderBulkBar();
   if (state.tab === "log") { const l = $("#logPre"); if (l) l.scrollTop = l.scrollHeight; }
 }
@@ -673,6 +678,8 @@ function proposalHtml(m, mi, p, pi) {
   return `<div class="proposal"><div class="proposal-text"><div>${what}<b>${esc(proposalText(p))}</b></div>
     ${p.reason ? `<div class="muted">${esc(p.reason)}</div>` : ""}</div><div class="proposal-act">${status}</div></div>`;
 }
+const CHAT_HINT = "Enter to send · Shift+Enter for a new line · only you and the agent see this";
+const micIcon = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>`;
 function discussHtml() {
   const c = state.chat || { messages: [], decisions: [] };
   const intro = `<div class="banner info chat-banner"><div class="b-body"><b>Private chat with the review agent</b>
@@ -697,8 +704,10 @@ function discussHtml() {
   const thinking = state.chatBusy ? '<div class="msg msg-agent"><div class="msg-who">Review agent</div><span class="spin"></span> <span class="muted">Thinking (it may read the code first)…</span></div>' : "";
   const box = canChat ? `<div class="chat-box">
       <textarea id="chatInput" rows="3" placeholder="e.g. “Why is F3 high? The input is validated in the caller.”" ${state.chatBusy ? "disabled" : ""}></textarea>
-      <div class="chat-actions"><span class="muted">Enter to send · Shift+Enter for a new line · only you and the agent see this</span>
-        <button class="btn primary" data-chat-send ${state.chatBusy ? "disabled" : ""}>Send to agent</button></div></div>`
+      <div class="chat-actions"><span class="muted" id="chatHint">${CHAT_HINT}</span>
+        <span class="chat-btns">${SpeechRec ? `<button class="btn mic-btn" id="chatMic" data-chat-mic aria-label="Dictate your message" aria-pressed="false" ${state.chatBusy ? "disabled" : ""}>${micIcon}</button>` : ""}
+          <button class="btn primary" data-chat-send ${state.chatBusy ? "disabled" : ""}>Send to agent</button></span></div>
+      <div class="voice-note" id="voiceNote"></div></div>`
     : '<div class="empty">There is no finished report to discuss yet.</div>';
   return `${intro}${decs}<div class="chat-log" id="chatLog">${msgs || '<p class="muted">No messages yet.</p>'}${thinking}</div>${box}`;
 }
@@ -707,7 +716,10 @@ async function sendChat() {
   const text = input?.value.trim();
   if (!text || state.chatBusy) return;
   const key = state.detail.pr.key;
+  endVoice();
+  voiceNote = "";
   state.chatBusy = true;
+  state.sendingPr = key;
   state.chatDraft = "";
   input.value = "";  // renderDetail() saves the box's current text as the draft
   state.chat.messages.push({ role: "you", text, at: new Date().toISOString(), run_id: state.runId, pending: true });
@@ -720,6 +732,7 @@ async function sendChat() {
     toast(`The agent couldn't answer: ${err.message}`);
   }
   state.chatBusy = false;
+  if (state.sendingPr === key) state.sendingPr = null;
   if (state.detail?.pr.key === key) renderDetail();
 }
 async function chatAction(path, body, okMsg) {
@@ -732,7 +745,7 @@ async function chatAction(path, body, okMsg) {
   renderDetail();
 }
 document.addEventListener("click", (e) => {
-  const t = e.target.closest("[data-discuss],[data-chat-send],[data-apply],[data-decline],[data-rereview],[data-undo-dec]");
+  const t = e.target.closest("[data-discuss],[data-chat-send],[data-chat-mic],[data-apply],[data-decline],[data-rereview],[data-undo-dec]");
   if (!t || !state.detail) return;
   e.preventDefault();
   if (t.dataset.discuss) {
@@ -746,6 +759,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   if ("chatSend" in t.dataset) { sendChat(); return; }
+  if ("chatMic" in t.dataset) { if (voice) finishVoice(); else startVoice(); return; }
   const [mi, pi] = (t.dataset.apply || t.dataset.decline || t.dataset.rereview || "").split(":").map(Number);
   if (t.dataset.apply) {
     const m = state.chat.messages[mi]; const p = m.proposals[pi];
@@ -760,6 +774,124 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.target.id === "chatInput" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
+});
+
+/* --------------------------------------------- dictation into the chat box (browser speech recognition) */
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const VOICE_STOP_WAIT_MS = 2000;
+const VOICE_ERRORS = {
+  "not-allowed": "The microphone is blocked. Allow it for this site from the icon in the address bar, check that your system lets the browser use it, then click the mic again.",
+  "service-not-allowed": "The browser's speech service is blocked. Allow the microphone for this site and, in Safari, turn on Dictation in your system's keyboard settings, then click the mic again.",
+  "audio-capture": "No microphone was found. Connect one or choose it in your system's sound settings, then click the mic again.",
+  "no-speech": "Nothing was heard, so dictation stopped. Any words heard so far are kept.",
+  network: "The browser couldn't reach its speech service, so dictation stopped. Any words heard so far are kept. Check your connection, or type instead.",
+  "language-not-supported": "The browser's speech service doesn't support your browser's language. You can still type.",
+};
+// Chinese, Japanese and Thai don't put spaces between phrases; \u3001-\u303f and \uff01-\uff65 are their punctuation.
+const NO_SPACE = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Thai}ー\\u3001-\\u303f\\uff01-\\uff65]";
+const NO_SPACE_END = new RegExp(`${NO_SPACE}$`, "u");
+const NO_SPACE_START = new RegExp(`^${NO_SPACE}`, "u");
+// The current recording, or null. `before` is the box's text when it started; dictated words go after it.
+let voice = null;
+let voiceNote = "";
+let voiceNoticeSeen = Boolean(localGet("voice-notice"));
+
+function drawVoice() {
+  const mic = $("#chatMic");
+  if (!mic) return;
+  mic.classList.toggle("recording", Boolean(voice));
+  mic.setAttribute("aria-pressed", String(Boolean(voice)));
+  mic.title = voice ? "Stop dictation" : "Dictate your message";
+  const label = { starting: "Waiting for the microphone…", listening: "Listening…", stopping: "Finishing…" }[voice?.phase];
+  $("#chatHint").innerHTML = voice ? `<b class="voice-on">${label}</b> Click the mic to stop · Esc to discard` : CHAT_HINT;
+  $("#voiceNote").textContent = voiceNote;
+}
+function setVoicePhase(phase, said) {
+  voice.phase = phase;
+  drawVoice();
+  if (said) $("#voiceLive").textContent = said;
+}
+function startVoice() {
+  const box = $("#chatInput");
+  if (!SpeechRec || !box || box.disabled) return;
+  if (!voiceNoticeSeen) {
+    if (!confirm("Your browser turns speech into text, and may send the audio to its own speech service (Chrome uses Google's). PRism never receives or stores the audio.\n\nStart dictation?")) return;
+    voiceNoticeSeen = true;
+    localSet("voice-notice", "1");
+  }
+  const rec = new SpeechRec();
+  const session = { rec, phase: "starting", before: box.value };
+  const whileCurrent = (fn) => (e) => { if (voice === session) fn(e); };
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || "en-US";
+  rec.onstart = whileCurrent(() => { if (session.phase === "starting") setVoicePhase("listening", "Listening"); });
+  rec.onresult = whileCurrent((e) => showHeard([...e.results].map((r) => r[0].transcript)));
+  rec.onerror = whileCurrent((e) => {
+    const expected = session.phase === "stopping" && ["no-speech", "aborted"].includes(e.error);
+    endVoice(expected ? "" : VOICE_ERRORS[e.error] || "Dictation stopped unexpectedly. Any words heard so far are kept.");
+  });
+  rec.onend = whileCurrent(() => endVoice(session.phase === "stopping" ? "" : "The browser ended dictation. Click the mic to carry on."));
+  voice = session;
+  voiceNote = "";
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  drawVoice();
+  try { rec.start(); } catch { endVoice("Dictation couldn't start. Click the mic to try again."); }
+}
+// The mic button: let the recogniser deliver its last words, but don't wait for it forever.
+function finishVoice() {
+  const session = voice;
+  $("#chatInput").focus();  // so Enter sends; on the mic it would start a new recording
+  if (session.phase === "stopping") return;
+  setVoicePhase("stopping");
+  setTimeout(() => { if (voice === session) endVoice(); }, VOICE_STOP_WAIT_MS);
+  try { session.rec.stop(); } catch { endVoice(); }
+}
+// Ends the recording now. What's in the box stays; anything the recogniser sends later is ignored.
+function endVoice(note = "", said = "Dictation stopped") {
+  if (!voice) return;
+  const { rec } = voice;
+  voice = null;
+  voiceNote = note;
+  try { rec.abort(); } catch { /* already ended */ }
+  drawVoice();
+  $("#voiceLive").textContent = note || said;
+}
+function cancelVoice() {
+  const box = $("#chatInput");
+  box.value = voice.before;
+  endVoice("", "Dictation discarded");
+  box.focus();
+}
+// Adds each piece of speech after the text, with a space where the language uses them.
+function withSpeech(before, pieces) {
+  return pieces.map((p) => p.trim()).filter(Boolean).reduce((text, piece) => {
+    const joined = !text || /\s$/.test(text) || /^[,.!?;:]/.test(piece) || (NO_SPACE_END.test(text) && NO_SPACE_START.test(piece));
+    return text + (joined ? "" : " ") + piece;
+  }, before);
+}
+// Every event carries all the speech of this recording, so the dictated part is rebuilt each time.
+function showHeard(pieces) {
+  const box = $("#chatInput");
+  const { selectionStart, selectionEnd } = box;
+  const atEnd = selectionEnd === box.value.length;
+  box.value = withSpeech(voice.before, pieces);
+  if (atEnd) box.scrollTop = box.scrollHeight;
+  else box.setSelectionRange(selectionStart, selectionEnd);
+}
+// Typing takes over: the recogniser may still revise its words, which would undo the edit.
+function stopVoiceForTyping(e) {
+  if (voice && e.target.id === "chatInput") endVoice("Dictation stopped because you started typing. Click the mic to carry on.");
+}
+document.addEventListener("input", stopVoiceForTyping);
+document.addEventListener("compositionstart", stopVoiceForTyping);
+document.addEventListener("keydown", (e) => {
+  const dialogOpen = state.modal || $("#typedConfirm")?.innerHTML;
+  if (voice && e.key === "Escape" && !e.isComposing && !dialogOpen) { e.preventDefault(); cancelVoice(); }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) endVoice("Dictation stopped because you left this page. Your words are kept.");
 });
 
 function posted(id) { return state.run?.posted?.[id] || null; }
@@ -1544,6 +1676,8 @@ document.addEventListener("click", async (e) => {
 });
 
 async function route() {
+  endVoice();
+  voiceNote = "";
   const h = location.hash.slice(1) || "/";
   if (h === "/settings/kb/guide") {
     state.detail = null; state.run = null; state.view = "settings-kb";
@@ -1749,9 +1883,11 @@ async function refresh() {
     state.meta = data.meta;
     if (data.meta.ui_version) {
       const changed = refresh.uiVersion && refresh.uiVersion !== data.meta.ui_version;
-      const dialogOpen = state.modal || $("#typedConfirm")?.innerHTML;
-      if (changed && !dialogOpen) { location.reload(); return; }
-      if (!changed) refresh.uiVersion = data.meta.ui_version;  // while a dialog is open, reload on a later refresh
+      const chatBox = $("#chatInput");
+      const draft = chatBox ? chatBox.value : state.detail && state.chatDraft;  // the box only exists on its own tab
+      const inUse = state.modal || $("#typedConfirm")?.innerHTML || voice || draft || state.sendingPr;  // a failed send puts the text back in the box
+      if (changed && !inUse) { location.reload(); return; }
+      if (!changed) refresh.uiVersion = data.meta.ui_version;  // while a dialog or chat draft is open, reload on a later refresh
     }
   } catch {
     $("#syncStatus").className = "sync err";
