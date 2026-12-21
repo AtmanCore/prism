@@ -16,6 +16,7 @@ Stdlib only; run with any Python 3.9+.
 from __future__ import annotations
 
 import copy
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -23,6 +24,7 @@ import logging
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -43,6 +45,7 @@ REPORTS = DATA / "reports"
 WORKSPACE = ROOT / "workspace"
 REPOS_DIR = WORKSPACE / "repos"
 PRS_DIR = WORKSPACE / "prs"
+CHAT_REPOS_DIR = WORKSPACE / "chat-repos"  # other GitHub repos the chat agent asked PRism to fetch
 STATIC = ROOT / "static"
 STATE_FILE = DATA / "state.json"
 KB_STAMP_FILE = DATA / "kb_refresh.json"
@@ -225,6 +228,8 @@ DEFAULTS: dict = {
     "response_check_timeout_sec": 900,
     "claude": {"bin": "claude", "model": None, "draft_model": "sonnet", "chat_model": None},
     "chat_timeout_sec": 600,
+    # Extra local folders "Ask the agent" may read (read-only), e.g. another checkout. Never your home folder.
+    "chat": {"read_dirs": []},
     # After a review, /compact a copy of its session (cheap while its cache is warm) so "Ask the agent"
     # starts from the reviewer's own memory of the code. false = chats start from the report alone.
     "compact_after_review": True,
@@ -1586,6 +1591,11 @@ def cleanup_inactive() -> None:
                     shutil.rmtree(wt, ignore_errors=True)
             except Exception:
                 log.exception("cleaning up the worktree of %s failed", pr.get("key"))
+        try:
+            for name in prune_chat_repos():
+                log.info("removed %s from the chat's clone cache (unused for 14 days)", name)
+        except Exception:
+            log.exception("pruning the chat's clone cache failed")
 
 
 
@@ -2463,7 +2473,8 @@ def build_chat_prompt(pr: dict, key: str, run_id: str, data: dict) -> str:
         head_ref=pr["head_ref"], base_ref=pr["base_ref"], run_id=run_id,
         verdict=data.get("verdict") or "n/a", summary=data.get("summary") or "",
         findings=json.dumps(slim, indent=1),
-        decisions="\n".join(map(decision_line, ds)) if ds else "None yet.")
+        decisions="\n".join(map(decision_line, ds)) if ds else "None yet.",
+        access=chat_access_section(pr))
 
 
 COMPACT_PROMPT = ("/compact This session will be used to discuss the review with the reviewer. Keep every "
@@ -2600,11 +2611,362 @@ def compacted_review_session(pr: dict, run_dir: Path, data: dict) -> str | None:
 SESSION_UNUSABLE_RE = re.compile(r"No conversation found|prompt is too long|context.{0,20}(limit|window)", re.I)
 
 
+SECRET_FILE_PATTERNS = (
+    ".env", ".env.local", ".env.*.local", ".env.production", ".env.prod", ".env.development", ".env.dev",
+    ".env.staging", ".env.test", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+    "id_ed25519*", "credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
+    ".npmrc", ".pypirc", ".pgpass", "*.tfstate", "*.tfstate.backup", ".docker/config.json", ".kube/config",
+    ".ssh/**", ".aws/**", ".gnupg/**", ".config/gh/**", ".config/gcloud/**",
+)
+GIT_READ_SUBCOMMANDS = ("log", "show", "diff", "ls-tree", "ls-files", "status", "blame", "rev-parse", "cat-file",
+                        "show-ref", "for-each-ref", "merge-base")
+GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
+                    "gh search")
+# No find (-exec), rg (--pre), sed, sort (-o), python or env: each can run programs or write files.
+SHELL_READ_COMMANDS = ("cd", "ls", "cat", "head", "tail", "wc", "grep")
+# `git --git-dir=* log *` would also match `git --git-dir=x push ... log`, so these are denied explicitly.
+GIT_WRITE_SUBCOMMANDS = ("push", "fetch", "pull", "commit", "reset", "checkout", "switch", "branch", "tag", "config",
+                         "remote", "gc", "update-ref", "worktree", "clone", "submodule", "rm", "mv", "add", "apply",
+                         "am", "merge", "rebase", "cherry-pick", "revert", "clean", "stash", "restore", "notes",
+                         "replace", "prune", "repack", "filter-branch", "grep")
+# Options that make an allowed git read write a file or run a program.
+GIT_UNSAFE_OPTIONS = ("-c", "--config-env", "--exec-path", "--output", "-O", "--open-files-in-pager", "--ext-diff")
+
+
+def git_dir_rules(subcommands: tuple[str, ...]) -> list[str]:
+    """`git --git-dir=<bare clone> <subcommand> ...` rules, with and without arguments."""
+    return [rule for sub in subcommands for rule in (f"Bash(git --git-dir=* {sub})", f"Bash(git --git-dir=* {sub} *)")]
+
+
+# Only for the chat, which can read beyond the PR checkout. "//" anchors a rule at the filesystem root,
+# so each one covers KBs, clones and chat.read_dirs alike, and Claude Code applies it to simple shell reads.
+CHAT_EXTRA_DENY = (
+    [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
+    + ["Bash(gh pr checkout:*)"]
+    + git_dir_rules(GIT_WRITE_SUBCOMMANDS)
+    + [f"Bash(git * {option}*)" for option in GIT_UNSAFE_OPTIONS]
+)
+CHAT_FETCH_BUDGET_SEC = 90  # stays under the Bash tool's 2-minute default, with room to stop git
+CHAT_REPO_MAX_AGE_SEC = 14 * 86400
+CHAT_REPO_USED_MARKER = "prism-last-used"
+_WARNED_READ_DIRS: set[str] = set()
+
+
+def chat_allowed_tools() -> list[str]:
+    """The only commands the chat may run: git, gh and shell reads, and fetch-repo. Anything else is denied."""
+    git_rules = [f"Bash(git {sub}:*)" for sub in GIT_READ_SUBCOMMANDS] + git_dir_rules(GIT_READ_SUBCOMMANDS)
+    return (git_rules + [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS]
+            + [f"Bash({fetch_repo_command()}:*)"])
+
+
+def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
+    """Every configured KB folder that exists, and the KBs whose folder is missing."""
+    present, missing = [], []
+    for kb in CONFIG.get("knowledge_bases", []):
+        if not kb.get("path"):
+            continue
+        path = xpath(kb["path"])
+        if path.is_dir():
+            present.append(path)
+        else:
+            missing.append({"name": kb.get("name") or kb.get("id"), "path": str(path)})
+    return present, missing
+
+
+def read_dir_problem(path: Path) -> str | None:
+    if not path.is_dir():
+        return "not mounted in the container" if IN_DOCKER else "doesn't exist or isn't a folder"
+    home = Path.home().resolve()
+    if home.is_relative_to(path):
+        return "too broad: it contains the home folder"
+    if path.is_relative_to(home) and path.relative_to(home).parts[0].startswith("."):
+        return "inside a hidden folder of the home folder (settings and credentials live there)"
+    return None
+
+
+def warn_read_dirs_once(message: str) -> None:
+    if message not in _WARNED_READ_DIRS:
+        _WARNED_READ_DIRS.add(message)
+        log.warning("chat.read_dirs: %s", message)
+
+
+def configured_read_dirs() -> list:
+    raw = (CONFIG.get("chat") or {}).get("read_dirs") or []
+    if isinstance(raw, str):
+        warn_read_dirs_once(f"should be a list of folders, not a string; using [{raw!r}]")
+        return [raw]
+    return raw if isinstance(raw, list) else []
+
+
+def chat_read_dirs() -> tuple[list[Path], list[dict]]:
+    """chat.read_dirs, expanded. Invalid entries are skipped and logged once each."""
+    valid, skipped = [], []
+    for raw in configured_read_dirs():
+        if not isinstance(raw, str):
+            warn_read_dirs_once(f"skipping {raw!r} (not a folder path)")
+            continue
+        if not raw.strip():
+            continue
+        path = xpath(raw.strip()).resolve()
+        problem = read_dir_problem(path)
+        if problem is None:
+            valid.append(path)
+            continue
+        skipped.append({"path": raw, "reason": problem})
+        warn_read_dirs_once(f"skipping {raw} ({problem})")
+    return valid, skipped
+
+
+def chat_add_dirs() -> list[str]:
+    """Folders the chat may read besides the PR checkout: PRism's clones, the KBs and chat.read_dirs."""
+    kb_dirs, _ = configured_kb_dirs()
+    extra, _ = chat_read_dirs()
+    return list(dict.fromkeys(str(d) for d in [WORKSPACE, *kb_dirs, *extra]))
+
+
+def fetch_repo_command() -> str:
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'server.py'))} fetch-repo"
+
+
+def chat_kb_lines(pr: dict) -> list[str]:
+    attached = {m["path"]: m for m in match_kbs(pr)}
+    present, missing = configured_kb_dirs()
+    if not present and not missing:
+        return ["- Knowledge bases: none configured."]
+    lines = ["- Knowledge bases (markdown docs about the system):"]
+    for path in present:
+        kb = next((k for k in CONFIG.get("knowledge_bases", []) if k.get("path") and xpath(k["path"]) == path), {})
+        name = kb.get("name") or kb.get("id")
+        match = attached.get(str(path))
+        if match is None:
+            lines.append(f"  - **{name}** at `{path}`: not attached to {pr['repo']}, still readable")
+            continue
+        services = match["services"]
+        lines.append(f"  - **{name}** at `{path}`: attached to this PR"
+                     + (f", services: {', '.join(services)}" if services else ""))
+        for service in services:
+            service_dir = kb_service_dir(kb, service)
+            if service_dir:
+                lines.append(f"    - {service} docs: `{service_dir}/`")
+    where = "not mounted in this container" if IN_DOCKER else "folder missing"
+    lines += [f"  - **{m['name']}**: configured at `{m['path']}`, but {where}" for m in missing]
+    return lines
+
+
+def chat_folder_lines() -> list[str]:
+    valid, skipped = chat_read_dirs()
+    lines = [
+        f"- PRism's clones: `{REPOS_DIR}/<owner>__<name>.git` (bare clones of reviewed repos), "
+        f"`{PRS_DIR}/` (other PR checkouts), `{CHAT_REPOS_DIR}/` (repos fetched for this chat).",
+        "- Extra folders (`chat.read_dirs`): " + (", ".join(f"`{d}`" for d in valid) if valid else "none."),
+    ]
+    lines += [f"  - skipped `{s['path']}`: {s['reason']}" for s in skipped]
+    return lines
+
+
+def chat_access_section(pr: dict) -> str:
+    """What the chat agent may read and run, and how to explain anything it can't."""
+    fetch = fetch_repo_command()
+    lines = ["- This PR's checkout: the current directory.", *chat_kb_lines(pr), *chat_folder_lines()]
+    lines += [
+        "- GitHub, read-only: `gh pr view|diff|checks <n> -R <owner>/<name>`, `gh pr list -R <owner>/<name>`, "
+        "`gh issue view|list -R <owner>/<name>`, `gh search prs|issues|code|repos ...`.",
+        f"- Another repo's code: run `{fetch} <owner>/<name> [branch|tag|full 40-character sha|pull/<n>/head]`. "
+        "PRism fetches it into its own clone cache and prints the path, the commit and how to read it with "
+        "`git --git-dir=<path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: files download on "
+        "demand. Abbreviated SHAs can't be fetched. Never clone or fetch anywhere else.",
+        "",
+        "Commands you can run (everything else is denied, so don't try):",
+        "- git reads: `git " + "|".join(GIT_READ_SUBCOMMANDS) + "`, in the current directory or as "
+        "`git --git-dir=<path> <subcommand>` for a bare clone. No `git -C`, `-c`, `--output` or `git grep`.",
+        "- gh reads: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
+        "- shell reads: " + ", ".join(f"`{c}`" for c in SHELL_READ_COMMANDS) + " (`grep -rn` to search a folder, "
+        "`ls -R` to list one). No find, rg, sed, python, env or scripts.",
+        "",
+        "Rules for these:",
+        "- Never read secrets: `.env` files (`.env.example` is fine), private keys (`*.pem`, `*.key`, `id_rsa*`, "
+        "`id_ed25519*`), `credentials*.json`, `.netrc`, `.npmrc`, `.pgpass`, `*.tfstate`, `.git-credentials`, "
+        "`~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker`. Not with any command. If asked, say they're off limits.",
+        "- If the reviewer asks for a folder outside these places, don't search for it. Say in one line what's "
+        "missing and how to add it: attach a knowledge base to this repo (PR page → **Attach a knowledge "
+        "base…**), or add the folder to `chat.read_dirs` in config.json and restart PRism.",
+        "- When a `gh` or `git` command fails, give a one-line reason: not found; no access (private repo, "
+        "token lacks the `repo` scope, or the org's SSO isn't authorized for the token); rate limited; or timed "
+        "out. Retry at most once.",
+    ]
+    if IN_DOCKER:
+        lines.append(
+            "- You run inside PRism's Docker container. Folders on the reviewer's computer (`/Users/...`, "
+            "`/home/...`, `C:\\...`) don't exist here. Say so plainly and suggest mounting the folder: "
+            "`./setup.sh kb` for a knowledge base, or a volume in docker-compose.override.yml plus "
+            "`chat.read_dirs` for anything else, then restart the container.")
+    return "\n".join(lines)
+
+
+def access_digest(section: str) -> str:
+    return hashlib.sha256(section.encode()).hexdigest()[:16]
+
+
+GIT_FAILURES = (
+    (re.compile(r"couldn't find remote ref|not our ref|unknown revision", re.I),
+     "{repo}: {ref} not found (check the branch or tag; a commit needs its full 40-character SHA)."),
+    (re.compile(r"saml|\bsso\b", re.I),
+     "{repo}: the token isn't authorized for this organization's SSO. Authorize it in GitHub's token settings."),
+    (re.compile(r"rate limit", re.I), "GitHub rate limit hit. Try again in a few minutes."),
+    (re.compile(r"repository not found|not found", re.I),
+     "{repo}: not found, or the token can't see it (a private repo needs the token's `repo` scope)."),
+    (re.compile(r"permission denied|authentication failed|could not read username|403", re.I),
+     "{repo}: no access. Check the GitHub token or SSH key PRism uses."),
+    (re.compile(r"could not resolve host|network is unreachable|connection timed out", re.I),
+     "can't reach GitHub (network)."),
+)
+
+
+def explain_git_failure(detail: str, repo: str, ref: str | None) -> str:
+    for pattern, message in GIT_FAILURES:
+        if pattern.search(detail):
+            return message.format(repo=repo, ref=ref or "ref")
+    last = next((ln.strip() for ln in reversed(detail.strip().splitlines()) if ln.strip()), "unknown error")
+    return f"{repo}: {last[:200]}"
+
+
+def chat_fetch_timeout() -> int:
+    """The whole fetch-repo budget: a third of a chat reply, and under the Bash tool's own 2-minute limit."""
+    return max(10, min(CHAT_FETCH_BUDGET_SEC, int(CONFIG.get("chat_timeout_sec", 600)) // 3))
+
+
+def run_until(cmd: list[str], cwd: Path | None, deadline: float) -> str:
+    """Run `cmd` in its own process group; on reaching `deadline` the whole group is stopped."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=max(5, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        stop_process(proc)
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:4])} failed ({proc.returncode}): {err.strip()[:800]}")
+    return out
+
+
+@contextmanager
+def chat_repo_lock(name: str, deadline: float):
+    """One fetch per chat repo at a time, across processes; TimeoutExpired if it's still busy at `deadline`."""
+    CHAT_REPOS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CHAT_REPOS_DIR / f".{name}.lock", "w") as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(f"fetch-repo lock {name}", 0) from None
+                time.sleep(0.5)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def remove_stale_fetch_temps(older_than_sec: float) -> None:
+    for tmp in CHAT_REPOS_DIR.glob(".*.tmp"):
+        try:
+            if time.time() - tmp.stat().st_mtime > older_than_sec:
+                shutil.rmtree(tmp, ignore_errors=True)
+        except FileNotFoundError:
+            continue
+
+
+def fetched_ref(ref: str) -> str:
+    """A ref name per requested ref. Hashed, so `x` and `x/y` can't collide as files under refs/."""
+    return f"refs/fetched/{hashlib.sha256(ref.encode()).hexdigest()[:16]}"
+
+
+def fetch_repo_for_chat(repo: str, ref: str | None = None) -> tuple[Path, str | None]:
+    """Blobless bare clone (or update) of `repo` in CHAT_REPOS_DIR; returns its path and `ref`'s commit."""
+    if not REPO_NAME_RE.match(repo or "") or ".." in repo:
+        raise ValueError(f"not a GitHub repo name (owner/name): {repo!r}")
+    if ref is not None and (not REF_RE.match(ref) or ".." in ref):
+        raise ValueError(f"not a branch, tag, commit or pull/<n>/head: {ref!r}")
+    budget = chat_fetch_timeout()
+    deadline = time.monotonic() + budget
+    dest = CHAT_REPOS_DIR / f"{repo.replace('/', '__')}.git"
+    with chat_repo_lock(dest.name, deadline):
+        remove_stale_fetch_temps(budget + 60)
+        if not dest.exists():
+            tmp = CHAT_REPOS_DIR / f".{dest.name}.{os.getpid()}.tmp"
+            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                run_until(["git", "clone", "--quiet", "--bare", "--filter=blob:none",
+                           CONFIG["github"]["clone_url"].format(repo=repo), str(tmp)], None, deadline)
+                tmp.rename(dest)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        elif ref is None:
+            run_until(["git", "fetch", "--quiet", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                      dest, deadline)
+        sha = None
+        if ref is not None:
+            run_until(["git", "fetch", "--quiet", "--no-tags", "origin", f"+{ref}:{fetched_ref(ref)}"], dest, deadline)
+            sha = run_until(["git", "rev-parse", fetched_ref(ref)], dest, deadline).strip()
+        (dest / CHAT_REPO_USED_MARKER).touch()
+    return dest, sha
+
+
+def prune_chat_repos(max_age_sec: float = CHAT_REPO_MAX_AGE_SEC) -> list[str]:
+    """Delete fetched chat repos nobody used for `max_age_sec`. A repo being fetched right now is skipped."""
+    removed: list[str] = []
+    for dest in sorted(CHAT_REPOS_DIR.glob("*.git")) if CHAT_REPOS_DIR.is_dir() else []:
+        marker = dest / CHAT_REPO_USED_MARKER
+        if time.time() - (marker if marker.exists() else dest).stat().st_mtime < max_age_sec:
+            continue
+        try:
+            with chat_repo_lock(dest.name, time.monotonic()):
+                shutil.rmtree(dest, ignore_errors=True)
+        except subprocess.TimeoutExpired:
+            continue
+        removed.append(dest.name)
+    return removed
+
+
+def fetch_repo_cli(args: list[str]) -> int:
+    """`server.py fetch-repo owner/name [ref]`: the chat agent's only way to fetch another repo."""
+    if not 1 <= len(args) <= 2:
+        print("usage: server.py fetch-repo <owner>/<name> [branch|tag|full-sha|pull/<n>/head]", file=sys.stderr)
+        return 2
+    repo, ref = args[0], (args[1] if len(args) == 2 else None)
+    try:
+        dest, sha = fetch_repo_for_chat(repo, ref)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except subprocess.TimeoutExpired:
+        print(f"error: {repo}: gave up after {chat_fetch_timeout()}s (repo too big, GitHub slow, or another fetch "
+              "of it is running). Use gh pr diff / gh search code instead.", file=sys.stderr)
+        return 1
+    except RuntimeError as exc:
+        print(f"error: {explain_git_failure(str(exc), repo, ref)}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: {repo}: couldn't write PRism's clone cache ({exc.strerror or exc}).", file=sys.stderr)
+        return 1
+    target = sha or "HEAD"
+    git = f"git --git-dir={shlex.quote(str(dest))}"
+    print(f"fetched {repo} into {dest}" + (f"; {ref} is commit {sha}" if sha else " (default branch is HEAD)"))
+    print("read it with:")
+    for read in (f"log --oneline -20 {target}", f"ls-tree -r --name-only {target}", f"show {target}:<file>"):
+        print(f"  {git} {read}")
+    return 0
+
+
 def run_chat_claude(wt: Path, prompt: str, session: str | None, fork: bool = False) -> dict | None:
     cmd = [CONFIG["claude"]["bin"], "-p", "--setting-sources", "user", "--output-format", "json",
            "--permission-mode", "default",
-           "--allowedTools", "Bash", "Read", "Grep", "Glob",
-           "--disallowedTools", *denied_tools()]
+           # No bare Read/Grep/Glob: unscoped they reach any file; without them they reach only cwd and --add-dir.
+           # No bare Bash either: the chat reads third-party content, so it only gets named read commands.
+           "--allowedTools", *chat_allowed_tools(),
+           "--disallowedTools", *denied_tools(), *CHAT_EXTRA_DENY,
+           "--add-dir", *chat_add_dirs()]
     if session:
         cmd += ["--resume", session]
     if session and fork:
@@ -2689,6 +3051,9 @@ def _chat_turn(key: str, run_id: str, message: str, pr: dict, run_dir: Path, dat
     note = ("[Since your last reply the reviewer applied:\n" + "\n".join(map(decision_line, fresh)) + "]\n\n"
             if fresh else "")
     session = chat["sessions"].get(run_id)
+    access = chat_access_section(pr)
+    if session and chat.get("access", {}).get(run_id) != access_digest(access):
+        note = f"[Your read access changed:\n{access}]\n\n" + note
     try:
         out = run_chat_claude(wt, note + message, session) if session else None
     except Exception:
@@ -2713,6 +3078,7 @@ def _chat_turn(key: str, run_id: str, message: str, pr: dict, run_dir: Path, dat
         reply, proposals = split_proposals(out["result"], data, load_decisions(key))
         chat = load_chat(key)
         chat["sessions"][run_id] = out.get("session_id")
+        chat.setdefault("access", {})[run_id] = access_digest(access)
         chat["messages"] += [
             {"role": "you", "text": message, "at": now_iso(), "run_id": run_id},
             {"role": "agent", "text": reply, "at": now_iso(), "run_id": run_id, "proposals": proposals,
@@ -3279,4 +3645,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["fetch-repo"]:
+        sys.exit(fetch_repo_cli(sys.argv[2:]))
     main()

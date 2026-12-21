@@ -52,6 +52,7 @@ Claude Code needs to be logged in as the same OS user the service runs as, becau
   "response_check_timeout_sec": 900,           // one check of replies to your comments
   "claude": { "bin": "claude", "model": null, "draft_model": "sonnet", "chat_model": null }, // null = your Claude Code default model
   "chat_timeout_sec": 600,                     // one "Ask the agent" reply
+  "chat": {"read_dirs": []},                   // extra local folders "Ask the agent" may read (see below)
   "compact_after_review": true,                // keep a compacted copy of each review's session for "Ask the agent"
   "compact_timeout_sec": 180,                  // one compaction; runs in the background after the review
   "reviewer": {
@@ -75,6 +76,22 @@ Claude Code needs to be logged in as the same OS user the service runs as, becau
 Restart after editing by hand (`./restart.sh`). Changes made in the UI apply immediately.
 
 The knowledge-base fields are described in [knowledge-bases.md](knowledge-bases.md#kb-fields).
+
+### Chat read access
+
+"Ask the agent" can always read the PR's checkout, your knowledge bases and PRism's clones under `workspace/`. To let it read another local folder, such as a checkout of a library the PR uses, list it in `chat.read_dirs`:
+
+```jsonc
+"chat": {"read_dirs": ["~/code/shared-lib", "/srv/docs"]}
+```
+
+- `~` and paths relative to the PRism folder work. Each entry must be an existing folder.
+- It must be a list (a single string is accepted with a warning). Your home folder itself, `/`, any folder that contains your home folder, and hidden folders in it (`~/.config`, `~/.ssh`, …) are refused. Refused and missing entries are skipped with a warning in the log, and the agent is told why.
+- Access is read-only. `.env`, private keys and credential files stay blocked inside these folders too.
+- **In Docker**, paths must be container paths: mount the folder in `docker-compose.override.yml` (for example `~/code/shared-lib:/home/prism/src/shared-lib:ro`) and list `/home/prism/src/shared-lib`.
+- Restart after editing (`./restart.sh`, or restart the container).
+
+Reviews don't use this setting.
 
 ---
 
