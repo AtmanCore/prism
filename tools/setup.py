@@ -6,7 +6,7 @@ you approve or generate the token there, paste it once into a hidden prompt, and
 it works before saving it to .env (gitignored, owner-only permissions). Tokens are never printed.
 
     ./setup.sh               walk through everything
-    ./setup.sh github        one part: github | claude | atlassian | kb
+    ./setup.sh github        one part: github | claude | atlassian | kb | repos
     ./setup.sh --check       test what's already in .env, change nothing
 
 Standard library only, like the service.
@@ -608,7 +608,21 @@ def find_kb_folders(max_depth: int = 3, budget_sec: float = 6.0) -> list[Path]:
     return sorted(found)
 
 
+KB_TARGET = "/home/prism/kb/"
+REPO_TARGET = "/home/prism/repos/"
+
+
 def current_kb_mounts() -> dict[str, str]:
+    """host path -> container path of the knowledge-base mounts this script wrote."""
+    return {host: target for host, target in current_mounts().items() if target.startswith(KB_TARGET)}
+
+
+def current_repo_mounts() -> dict[str, str]:
+    """host path -> container path of the local-repo mounts (./setup.sh repos)."""
+    return {host: target for host, target in current_mounts().items() if target.startswith(REPO_TARGET)}
+
+
+def current_mounts() -> dict[str, str]:
     """host path -> container path, from the override file this script writes."""
     if not OVERRIDE_FILE.exists():
         return {}
@@ -633,11 +647,41 @@ def yaml_str(value: str) -> str:
     return json.dumps(str(value).replace("$", "$$"))
 
 
-OVERRIDE_MARKER = "# Written by ./setup.sh kb"
+OVERRIDE_MARKER = "# Written by ./setup.sh"  # older files start "# Written by ./setup.sh kb", which matches too
 
 
 def override_is_ours() -> bool:
     return not OVERRIDE_FILE.exists() or OVERRIDE_FILE.read_text().startswith(OVERRIDE_MARKER)
+
+
+def mount_lines(folders: list[Path], target_root: str) -> tuple[list[str], list[str]]:
+    """Compose volume lines mounting each folder read-only under target_root, and 'host → target' lines."""
+    used, lines, shown = set(), [], []
+    for p in folders:
+        base = re.sub(r"[^A-Za-z0-9._-]", "-", p.name) or "folder"
+        name, n = base, 2
+        while name in used:
+            name, n = f"{base}-{n}", n + 1
+        used.add(name)
+        # Long volume syntax: no "src:dst" splitting, so colons, spaces and quotes in paths are safe.
+        lines += ["      - type: bind", f"        source: {yaml_str(p)}",
+                  f"        target: {yaml_str(target_root + name)}", "        read_only: true"]
+        shown.append(f"{p}  →  {target_root}{name}")
+    return lines, shown
+
+
+def write_override(kbs: list[Path], repos: list[Path]) -> list[str]:
+    """Write both kinds of mounts (or remove the file when there are none). Returns 'host → target' lines."""
+    kb_lines, kb_shown = mount_lines(kbs, KB_TARGET)
+    repo_lines, repo_shown = mount_lines(repos, REPO_TARGET)
+    if not kb_lines and not repo_lines:
+        if OVERRIDE_FILE.exists():
+            OVERRIDE_FILE.unlink()
+        return []
+    OVERRIDE_FILE.write_text(f"{OVERRIDE_MARKER} (kb, repos): your knowledge-base folders and local repos, "
+                             "mounted read-only. Personal (gitignored).\n"
+                             "services:\n  prism:\n    volumes:\n" + "\n".join(kb_lines + repo_lines) + "\n")
+    return kb_shown + repo_shown
 
 
 def setup_kbs(mode: str) -> None:
@@ -675,29 +719,119 @@ def setup_kbs(mode: str) -> None:
             warn(f"{p} isn't a folder.")
     if not chosen:
         if OVERRIDE_FILE.exists() and mounted:
-            OVERRIDE_FILE.unlink()
+            write_override([], [Path(h) for h in current_repo_mounts()])
             ok("Removed the knowledge-base mounts")
         else:
             say("  No knowledge bases mounted. Run ./setup.sh kb any time.")
         return
-    used, lines, shown = set(), [], []
-    for p in chosen:
-        base = re.sub(r"[^A-Za-z0-9._-]", "-", p.name) or "kb"
-        name, n = base, 2
-        while name in used:
-            name, n = f"{base}-{n}", n + 1
-        used.add(name)
-        # Long volume syntax: no "src:dst" splitting, so colons, spaces and quotes in paths are safe.
-        lines += ["      - type: bind", f"        source: {yaml_str(p)}",
-                  f"        target: {yaml_str('/home/prism/kb/' + name)}", "        read_only: true"]
-        shown.append(f"{p}  →  /home/prism/kb/{name}")
-    OVERRIDE_FILE.write_text(f"{OVERRIDE_MARKER}: your knowledge-base folders, mounted read-only. "
-                             "Personal (gitignored).\n"
-                             "services:\n  prism:\n    volumes:\n" + "\n".join(lines) + "\n")
+    shown = [line for line in write_override(chosen, [Path(h) for h in current_repo_mounts()])
+             if KB_TARGET in line]
     ok(f"Mounted {len(chosen)} folder(s) in docker-compose.override.yml")
     for line in shown:
         say(f"    {DIM}{line}{RESET}")
     say("  Apply with: docker compose up -d   then in the UI: Knowledge bases → Add → Browse… → kb/")
+
+
+# ------------------------------------------------------------------ Local repos for the agent chat
+
+REPO_LIST_MAX = 40
+
+
+def find_git_repos(max_depth: int = 3, budget_sec: float = 6.0) -> list[Path]:
+    """Git repos under your home folder (a folder holding .git), most recently changed first."""
+    home, start, found = Path.home(), time.time(), []
+    for dirpath, dirnames, filenames in os.walk(home):
+        depth = len(Path(dirpath).relative_to(home).parts)
+        if depth and (".git" in dirnames or ".git" in filenames):
+            found.append(Path(dirpath))
+            dirnames[:] = []  # don't list a repo's own subfolders or submodules
+            continue
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS] if depth < max_depth else []
+        if time.time() - start > budget_sec:
+            break
+
+    def changed(path: Path) -> float:
+        try:
+            return (path / ".git").stat().st_mtime
+        except OSError:
+            return 0.0
+    return sorted(found, key=changed, reverse=True)[:REPO_LIST_MAX]
+
+
+def repo_folder_problem(path: Path) -> str | None:
+    """Why the chat would refuse this folder (PRism checks again at start, with the full rules)."""
+    home = Path.home().resolve()
+    if path == home or home.is_relative_to(path):
+        return "it is or contains your home folder"
+    if path.is_relative_to(home) and any(part.startswith(".") for part in path.relative_to(home).parts):
+        return "it's a hidden folder in your home"
+    if ROOT.resolve().is_relative_to(path):
+        return "it contains PRism itself"
+    return None
+
+
+def setup_repos(mode: str) -> None:
+    heading("5", "Local repos for the agent chat (optional)")
+    say("  \"Ask the agent\" can read other local repos, read-only, when you list them in chat.read_dirs.")
+    try:
+        cfg = read_config(strict=True)
+    except ConfigUnreadable as exc:
+        warn(str(exc))
+        return
+    chat = cfg.setdefault("chat", {})
+    read_dirs = [d for d in chat.get("read_dirs") or [] if isinstance(d, str)]
+    docker = mode == "docker"
+    if docker and not override_is_ours():
+        warn("docker-compose.override.yml exists and wasn't written by this script, so it's left alone. Mount your")
+        warn(f"repos in it by hand (read-only, under {REPO_TARGET}) and list those container paths in chat.read_dirs.")
+        return
+    if docker:
+        say(f"  The container only sees what you mount: picked repos are mounted read-only under {REPO_TARGET}.")
+        mounted = current_repo_mounts()
+        current = [Path(h) for h in mounted]
+    else:
+        mounted = {}
+        current = [Path(os.path.expanduser(d)).resolve() for d in read_dirs]
+    say(f"  {DIM}Looking for git repos in your home folder…{RESET}")
+    if sys.platform == "darwin":
+        say(f"  {DIM}(macOS may ask to let Terminal access folders like Documents; \"Don't Allow\" is fine.){RESET}")
+    cands = list(dict.fromkeys(current + find_git_repos()))
+
+    def tilde(p):
+        return "~/" + str(p.relative_to(Path.home())) if p.is_relative_to(Path.home()) else str(p)
+    chosen = []
+    if cands:
+        idx = pick_many("Repos the agent chat may read:", [tilde(p) for p in cands],
+                        {i for i, p in enumerate(cands) if p in current})
+        chosen = [cands[i] for i in idx]
+    else:
+        say("  No git repos found automatically.")
+    while yes("Add another folder by path?", default=False):
+        p = Path(os.path.expanduser(ask("Folder path"))).resolve()
+        if not p.is_dir():
+            warn(f"{p} isn't a folder.")
+        elif repo_folder_problem(p):
+            warn(f"{p} can't be read by the chat: {repo_folder_problem(p)}.")
+        else:
+            chosen.append(p)
+    chosen = [p for p in dict.fromkeys(chosen) if not repo_folder_problem(p)]
+    if docker:
+        shown = [line for line in write_override([Path(h) for h in current_kb_mounts()], chosen)
+                 if REPO_TARGET in line]
+        targets = [line.split("  →  ")[1] for line in shown]
+        kept = [d for d in read_dirs if not d.startswith(REPO_TARGET)]
+        chat["read_dirs"] = kept + targets
+    else:
+        shown, targets = [], [str(p) for p in chosen]
+        chat["read_dirs"] = targets
+    save_config(cfg)
+    if not chosen:
+        ok("No local repos for the chat" + (" (removed the repo mounts)" if mounted else ""))
+        return
+    ok(f"The chat can read {len(chosen)} repo(s); chat.read_dirs in config.json updated")
+    for line in shown or targets:
+        say(f"    {DIM}{line}{RESET}")
+    say("  Apply with: " + ("docker compose up -d" if docker else "./restart.sh (or restart PRism)"))
 
 
 def main() -> int:
@@ -713,8 +847,8 @@ def main() -> int:
     if not mode:
         choice = ask("How will you run PRism? 1 = Docker (recommended), 2 = natively on this machine", "1")
         mode = "native" if choice.strip() == "2" else "docker"
-    parts = ([a for a in args if a in ("github", "claude", "atlassian", "jira", "confluence", "kb")]
-             or ["github", "claude", "atlassian", "kb"])
+    parts = ([a for a in args if a in ("github", "claude", "atlassian", "jira", "confluence", "kb", "repos")]
+             or ["github", "claude", "atlassian", "kb", "repos"])
     if "github" in parts:
         setup_github()
     if "claude" in parts:
@@ -723,6 +857,8 @@ def main() -> int:
         setup_atlassian(mode)
     if "kb" in parts:
         setup_kbs(mode)
+    if "repos" in parts:
+        setup_repos(mode)
     say(f"\n{BOLD}Done.{RESET} Re-test any time with ./setup.sh --check")
     say("Next: " + ("docker compose up -d --build   (then open http://localhost:6161)" if mode == "docker"
                     else "./start.sh   (or ./restart.sh if PRism is already running)"))

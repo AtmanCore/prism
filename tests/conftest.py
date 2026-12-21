@@ -79,6 +79,7 @@ def srv(tmp_path, monkeypatch):
         "WORKSPACE": workspace,
         "REPOS_DIR": workspace / "repos",
         "PRS_DIR": workspace / "prs",
+        "CHAT_REPOS_DIR": workspace / "chat-repos",
         "STATE_FILE": data / "state.json",
         "KB_STAMP_FILE": data / "kb_refresh.json",
         "CONFIG_FILE": root / "config.json",
@@ -101,6 +102,8 @@ def srv(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "KB_REFRESH", {})
     monkeypatch.setattr(s, "APPROVE_CACHE", {})
     monkeypatch.setattr(s, "_WARNED_SERVER_RULES", set())
+    monkeypatch.setattr(s, "_WARNED_CHAT_SETTINGS", set())
+    monkeypatch.setattr(s, "_WARNED_READ_DIRS", set())
     monkeypatch.setattr(s, "_last_poll_started", 0.0)
     monkeypatch.setattr(s, "IN_DOCKER", False)
     s.CLEARING.clear()

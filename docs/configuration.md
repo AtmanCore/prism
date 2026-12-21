@@ -52,6 +52,7 @@ Claude Code needs to be logged in as the same OS user the service runs as, becau
   "response_check_timeout_sec": 900,           // one check of replies to your comments
   "claude": { "bin": "claude", "model": null, "draft_model": "sonnet", "chat_model": null }, // null = your Claude Code default model
   "chat_timeout_sec": 600,                     // one "Ask the agent" reply
+  "chat": {"read_dirs": []},                   // extra local folders "Ask the agent" may read (see below)
   "compact_after_review": true,                // keep a compacted copy of each review's session for "Ask the agent"
   "compact_timeout_sec": 180,                  // one compaction; runs in the background after the review
   "reviewer": {
@@ -75,6 +76,23 @@ Claude Code needs to be logged in as the same OS user the service runs as, becau
 Restart after editing by hand (`./restart.sh`). Changes made in the UI apply immediately.
 
 The knowledge-base fields are described in [knowledge-bases.md](knowledge-bases.md#kb-fields).
+
+### Chat read access
+
+"Ask the agent" can always read the PR's checkout, your knowledge bases and PRism's clones under `workspace/`. To let it read another local folder, such as a checkout of a library the PR uses, list it in `chat.read_dirs`:
+
+```jsonc
+"chat": {"read_dirs": ["~/code/shared-lib", "/srv/docs"]}
+```
+
+- `~` and paths relative to the PRism folder work. Each entry must be an existing folder.
+- It must be a list (a single string is accepted with a warning). These are refused: your home folder itself, any folder that contains it, hidden folders in it (`~/.config`, `~/.ssh`, …), other users' home folders (anything under `/Users` or `/home` outside yours), PRism's own folder or any folder containing it (it holds `config.json`, `.env` and your chats), and system folders: `/`, anything at or under `/etc`, `/var`, `/root`, `/private/etc`, `/private/var`, `/usr`, `/bin`, `/sbin`, `/boot`, `/lib`, `/opt/homebrew/etc`, `/proc`, `/sys` or `/dev`, and any folder containing one (such as `/opt`). macOS temp folders under `/var/folders` are allowed. A knowledge base that breaks these rules (checked after following symlinks) isn't given to the chat either; reviews still read it. Refused and missing entries are skipped with a warning in the log, and the agent is told why.
+- Access is read-only. `.env`, private keys and credential files stay blocked inside these folders too.
+- **`./setup.sh repos`** finds git repos in your home folder and lets you tick the ones the chat may read. Natively it writes their paths here. In Docker it mounts each one read-only under `/home/prism/repos/<name>` in `docker-compose.override.yml` and lists that container path here; entries you added by hand are kept.
+- **In Docker**, paths must be container paths. To mount something by hand, add it to `docker-compose.override.yml` (for example `~/code/shared-lib:/home/prism/src/shared-lib:ro`) and list `/home/prism/src/shared-lib`.
+- Restart after editing (`./restart.sh`, or restart the container).
+
+Reviews don't use this setting.
 
 ---
 

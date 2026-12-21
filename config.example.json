@@ -16,6 +16,9 @@
   "review_timeout_sec": 2700,
   "response_check_timeout_sec": 900,
   "chat_timeout_sec": 600,
+  "chat": {
+    "read_dirs": []
+  },
   "compact_after_review": true,
   "compact_timeout_sec": 180,
   "claude": {
