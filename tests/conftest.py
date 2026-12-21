@@ -102,6 +102,7 @@ def srv(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "KB_REFRESH", {})
     monkeypatch.setattr(s, "APPROVE_CACHE", {})
     monkeypatch.setattr(s, "_WARNED_SERVER_RULES", set())
+    monkeypatch.setattr(s, "_WARNED_CHAT_SETTINGS", set())
     monkeypatch.setattr(s, "_WARNED_READ_DIRS", set())
     monkeypatch.setattr(s, "_last_poll_started", 0.0)
     monkeypatch.setattr(s, "IN_DOCKER", False)

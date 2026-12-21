@@ -2663,6 +2663,37 @@ def chat_allowed_tools() -> list[str]:
     return [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS + helpers]
 
 
+_WARNED_CHAT_SETTINGS: set[str] = set()
+
+
+def chat_setting_sources() -> str:
+    """`user`, unless your ~/.claude/settings.json would widen the chat; then "" (no settings files).
+
+    Allow rules merge with PRism's list, so a user rule such as `Bash`, `Bash(python:*)` or `Read` would let
+    the chat, which reads third-party text, run commands or open files outside its folders.
+    `additionalDirectories` would widen its folders the same way. MCP rules don't matter: the chat has no MCP tools.
+    """
+    try:
+        settings = json.loads((Path.home() / ".claude" / "settings.json").read_text())
+        permissions = settings.get("permissions") or {}
+        allow = permissions.get("allow") or []
+        extra_dirs = permissions.get("additionalDirectories") or []
+    except (OSError, ValueError, AttributeError):
+        return "user"
+    ours = set(chat_allowed_tools())
+    widening = [rule for rule in allow
+                if isinstance(rule, str) and not rule.startswith("mcp__") and rule not in ours]
+    if not widening and not extra_dirs:
+        return "user"
+    key = repr((widening, extra_dirs))
+    if key not in _WARNED_CHAT_SETTINGS:
+        _WARNED_CHAT_SETTINGS.add(key)
+        log.warning("~/.claude/settings.json allows %s%s, which would widen the agent chat; the chat runs "
+                    "without your settings files", ", ".join(widening[:5]) or "no extra commands",
+                    " and extra folders" if extra_dirs else "")
+    return ""
+
+
 def contains_prism_folder(path: Path) -> bool:
     """Whether `path` is PRism's own folder or its data folder, or contains one (config, .env, chats)."""
     path = path.resolve()
@@ -3602,7 +3633,7 @@ def git_read_cli(args: list[str]) -> int:
 
 
 def run_chat_claude(wt: Path, prompt: str, session: str | None, fork: bool = False) -> dict | None:
-    cmd = [CONFIG["claude"]["bin"], "-p", "--setting-sources", "user", "--output-format", "json",
+    cmd = [CONFIG["claude"]["bin"], "-p", "--setting-sources", chat_setting_sources(), "--output-format", "json",
            "--permission-mode", "default",
            # No bare Read/Grep/Glob: unscoped they reach any file; without them they reach only cwd and --add-dir.
            # No bare Bash either: the chat reads third-party content, so it only gets named read commands.

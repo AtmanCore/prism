@@ -1134,6 +1134,71 @@ class TestLateReviewFixes:
         assert b"Ada" in out
 
 
+class TestChatSettingSources:
+    def write_settings(self, permissions):
+        path = Path.home() / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"permissions": permissions}))
+
+    def test_no_settings_file_keeps_user(self, srv):
+        assert srv.chat_setting_sources() == "user"
+
+    @pytest.mark.parametrize("permissions", [
+        {"allow": ["mcp__jira__get_issue"]}, {"allow": []}, {"deny": ["Bash(rm:*)"]}, {"allow": ["Bash(ls:*)"]},
+    ])
+    def test_harmless_settings_keep_user(self, srv, permissions):
+        self.write_settings(permissions)
+        assert srv.chat_setting_sources() == "user"
+
+    @pytest.mark.parametrize("permissions", [
+        {"allow": ["Bash"]}, {"allow": ["Read"]}, {"allow": ["Bash(python:*)"]}, {"allow": ["WebFetch"]},
+        {"allow": ["mcp__x", "Bash(curl:*)"]}, {"additionalDirectories": ["/"]},
+    ])
+    def test_widening_settings_drop_user_settings(self, srv, permissions, caplog):
+        self.write_settings(permissions)
+        with caplog.at_level("WARNING"):
+            assert srv.chat_setting_sources() == ""
+            assert srv.chat_setting_sources() == ""
+        assert sum("would widen the agent chat" in r.getMessage() for r in caplog.records) == 1
+
+    def test_unreadable_settings_keep_user(self, srv):
+        path = Path.home() / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json")
+        assert srv.chat_setting_sources() == "user"
+
+    def test_chat_command_uses_it(self, srv, monkeypatch):
+        self.write_settings({"allow": ["Bash"]})
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        with pytest.raises(subprocess.TimeoutExpired):
+            srv.run_chat_claude(Path.home(), "hi", None)
+        index = seen["cmd"].index("--setting-sources")
+        assert seen["cmd"][index + 1] == ""
+
+    def test_tag_pointing_at_a_blob_prints_no_message_content(self, srv, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        (work / ".env").write_text("SECRET=TAGGED\n")
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(git + ["add", "-Af"])
+        subprocess.check_call(git + ["commit", "-qm", "init"])
+        with open(tmp_path / "blob", "w") as handle:
+            subprocess.check_call(git + ["rev-parse", "HEAD:.env"], stdout=handle)
+        subprocess.check_call(git + ["tag", "light", (tmp_path / "blob").read_text().strip()])
+        for fmt in ("%(contents)", "%(subject)", "%(body)", "%(trailers)"):
+            out, _, code, err = srv.git_read(["for-each-ref", f"--format={fmt}"], work, [kb])
+            assert code == 0, err
+            assert b"SECRET" not in out
+
+
 class TestGitReadRefFormats:
     """A tag can point at a blob, so ref-format atoms that print object content must be refused."""
 
