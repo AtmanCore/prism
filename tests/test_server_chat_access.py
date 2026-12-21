@@ -272,7 +272,9 @@ class TestRunChatClaudeArgs:
                                          "*.git/config", "*.p8", "*.p12", "*.pfx", "*.gpg", "*.asc", "*.ovpn",
                                          "secrets.json", "secrets.yml", "secrets.yaml", ".vault-token",
                                          ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
-                                         ".m2/settings.xml", ".gem/credentials", ".azure/**", ".config/doctl/**"])
+                                         ".m2/settings.xml", ".gem/credentials", ".azure/**", ".config/doctl/**",
+                                         "*.env", "*.env.*", "*.secret", "*.secrets", "kubeconfig*",
+                                         "*.kubeconfig", "*.pkcs12"])
     def test_secret_patterns(self, srv, pattern):
         assert f"Read(//**/{pattern})" in srv.CHAT_EXTRA_DENY
 
@@ -475,6 +477,11 @@ class TestPruneChatRepos:
         assert srv.prune_chat_repos() == ["a__old.git"]
         assert not old.exists() and fresh.exists()
 
+    def test_counts_only_clones_that_are_really_gone(self, srv, monkeypatch):
+        old = self._repo(srv, "a__old.git", 15)
+        monkeypatch.setattr(srv.shutil, "rmtree", lambda *a, **k: None)
+        assert srv.prune_chat_repos() == [] and old.exists()
+
     def test_keeps_the_lock_file_so_waiting_fetches_share_it(self, srv):
         self._repo(srv, "a__old.git", 15)
         with srv.chat_repo_lock("a__old.git", time.monotonic()):
@@ -660,6 +667,11 @@ class TestSearchFiles:
         ((".m2", "settings.xml"), True), (("settings.xml",), False), ((".gem", "credentials"), True),
         ((".azure", "accessTokens.json"), True), ((".config", "doctl", "config.yaml"), True), ((".s3cfg",), True),
         ((".dockercfg",), True), (("history.md",), False),
+        (("prod.env",), True), (("deploy", "app.env.local"), True), (("api.secret",), True), (("db.secrets",), True),
+        (("kubeconfig",), True), (("kubeconfig-prod.yaml",), True), (("prod.kubeconfig",), True),
+        (("cert.pkcs12",), True), (("src", "foo.environment.ts"), False), (("environment.ts",), False),
+        (("src", "env.ts"), False), (("envoy.yaml",), False), (("secret_rotation.py",), False),
+        (("docs", "kube-config.md"), False),
     ])
     def test_secret_path_matching(self, srv, parts, secret):
         assert srv.is_secret_path(parts) is secret
@@ -929,3 +941,74 @@ class TestHelperSignals:
         with pytest.raises(subprocess.TimeoutExpired):
             srv.run_capped(["sh", "-c", "sleep 30 & sleep 30"], dict(os.environ), time.monotonic() + 1, 100)
         assert time.monotonic() - started < 10
+
+
+class TestGitReadPositionals:
+    """Every positional before `--` must be an object, so a file name can't arrive as a working-tree path."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        (work / "a.txt").write_text("plain\n")
+        (work / "server.pem").write_text("SECRET pem\n")
+        (work / ".env").write_text("SECRET committed\n")
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(git + ["add", "-A"])
+        subprocess.check_call(git + ["commit", "-qm", "one"])
+        (work / "local.pem").write_text("SECRET never committed\n")
+        (work / ".env").write_text("SECRET changed locally\n")
+        return work, [kb]
+
+    @pytest.mark.parametrize("args", [
+        ["diff", "HEAD:a.txt", "server.pem"], ["diff", "HEAD:a.txt", ".env"], ["diff", "server.pem", "HEAD:a.txt"],
+        ["diff", "HEAD:a.txt", "local.pem"], ["diff", "local.pem", "HEAD:a.txt"], ["show", "server.pem"],
+        ["show", "local.pem"], ["log", "server.pem"], ["log", "-p", "local.pem"], ["shortlog", "server.pem"],
+        ["ls-tree", "HEAD", "server.pem"], ["diff", "HEAD", "server.pem"], ["diff", "HEAD:a.txt", "a.txt"],
+        ["diff", "HEAD:a.txt", "--", "server.pem"], ["diff", "HEAD:a.txt", "--", "a.txt"],
+        ["blame", "HEAD", "server.pem"], ["blame", "local.pem"], ["show", "HEAD:nope.txt"],
+        ["merge-base", "HEAD", "server.pem"], ["describe", "server.pem"],
+    ])
+    def test_plain_paths_never_pass_as_revisions(self, srv, repo, args):
+        work, roots = repo
+        with pytest.raises(srv.GitReadRefused):
+            srv.git_read(args, work, roots)
+
+    def test_real_revisions_and_blob_diffs_still_work(self, srv, repo):
+        work, roots = repo
+        for args in (["diff", "HEAD:a.txt", "HEAD:a.txt"], ["log", "--oneline", "HEAD"], ["log", "HEAD.."],
+                     ["show", "HEAD", "--", "a.txt"], ["ls-tree", "HEAD"], ["diff", "HEAD"]):
+            out, _, code, err = srv.git_read(args, work, roots)
+            assert code == 0, (args, err)
+            assert b"SECRET" not in out, args
+
+
+class TestGitReadMisc:
+    def test_reading_a_chat_clone_marks_it_used(self, srv, tmp_path):
+        work = tmp_path / "w"
+        work.mkdir()
+        (work / "a.txt").write_text("x\n")
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"])
+        subprocess.check_call(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t",
+                               "-c", "commit.gpgsign=false", "commit", "-qm", "one"])
+        bare = srv.CHAT_REPOS_DIR / "o__r.git"
+        subprocess.check_call(["git", "clone", "-q", "--bare", str(work), str(bare)])
+        marker = bare / srv.CHAT_REPO_USED_MARKER
+        assert not marker.exists()
+        srv.git_read(["--repo", str(bare), "log", "--oneline"], work, [srv.WORKSPACE.resolve()])
+        assert marker.exists()
+
+    @pytest.mark.parametrize("doc", ["usage.md", "safety.md"])
+    def test_docs_list_the_same_repo_targets(self, srv, doc):
+        text = (PROJECT / "docs" / doc).read_text()
+        assert all(target in text for target in srv.GIT_READ_REPO_TARGETS)
+
+    def test_prompt_lists_the_repo_targets(self, srv):
+        text = srv.chat_access_section(PR)
+        assert all(target in text for target in srv.GIT_READ_REPO_TARGETS)
+
+    def test_docs_say_secrets_are_matched_by_name(self, srv):
+        assert "a list of file names and folder names" in (PROJECT / "docs" / "safety.md").read_text()

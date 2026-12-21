@@ -2613,7 +2613,8 @@ SESSION_UNUSABLE_RE = re.compile(r"No conversation found|prompt is too long|cont
 
 
 SECRET_FILE_PATTERNS = (
-    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+    ".env*", "*.env", "*.env.*", "*.secret", "*.secrets", "kubeconfig*", "*.kubeconfig", "*.pkcs12",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
     "id_ed25519*", "credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
     ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
     ".kube/config", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
@@ -2801,10 +2802,11 @@ def chat_access_section(pr: dict) -> str:
         "is the current directory). It searches only these folders, skips secrets, `.git`, binary and big files, "
         f"and stops at {SEARCH_MAX_MATCHES} matches. Not cat, grep, head or tail: they're denied.",
         f"- Git: only `{git_read_command()} [--repo <path>] <subcommand> [options] [revs] [-- paths]`, never "
-        "`git` itself (denied). Subcommands: " + ", ".join(f"`{s}`" for s in GIT_READ_SPECS) + ". `--repo` is "
-        "a repo or bare clone in these folders (default: the current one); paths are relative to its top and "
-        "go after `--`. Common options are allowed; anything else is refused with a one-line reason. Secret files "
-        "are left out of its output, and reading one by name or blob id is refused: use `<rev>:<path>`.",
+        "`git` itself (denied). Subcommands: " + ", ".join(f"`{s}`" for s in GIT_READ_SPECS) + ". `--repo` "
+        "can only be: " + "; ".join(GIT_READ_REPO_TARGETS) + ". Anything else is refused. Revisions go before "
+        "`--` and must exist in the repo; paths are relative to the repo's top and go after `--`. Common "
+        "options are allowed; anything else is refused with a one-line reason. Secret files are left out of "
+        "its output, and reading one by name or blob id is refused: use `<rev>:<path>`.",
         "- GitHub: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
         "",
         "Rules for these:",
@@ -2962,9 +2964,12 @@ def prune_chat_repos(max_age_sec: float = CHAT_REPO_MAX_AGE_SEC) -> list[str]:
                 if not chat_repo_unused(dest, max_age_sec):  # a fetch used it while we waited for the lock
                     continue
                 shutil.rmtree(dest, ignore_errors=True)
+                # The .lock file stays (empty): a fetch may be waiting on it right now, and deleting it would
+                # let a second fetch lock a new file of the same name and run at the same time.
         except subprocess.TimeoutExpired:
             continue
-        removed.append(dest.name)
+        if not dest.exists():
+            removed.append(dest.name)
     return removed
 
 
@@ -3124,6 +3129,13 @@ def search_files_cli(args: list[str]) -> int:
     return 0 if matches or not note else 1
 
 
+# The only repos git-read reads (find_git_repo); docs/usage.md and docs/safety.md use the same words.
+GIT_READ_REPO_TARGETS = (
+    "this chat's own PR checkout (the default: the current folder)",
+    "a bare clone directly in PRism's clone caches "
+    "(`workspace/repos/<name>.git`, `workspace/chat-repos/<name>.git`)",
+    "a normal repo (a `.git` folder or pointer file) at or inside a knowledge base or `chat.read_dirs` folder",
+)
 GIT_READ_BUDGET_SEC = 60  # well under the Bash tool's 2-minute default
 GIT_READ_MAX_BYTES = 400_000
 DIFF_FLAGS = frozenset({
@@ -3244,9 +3256,8 @@ def refuse_nested_repos(start: Path, top: Path) -> None:
 def find_git_repo(start: Path, cwd: Path, roots: list[Path]) -> tuple[Path, Path | None, bool]:
     """(git dir, work tree or None if bare, PRism-made?) for the repo at or above `start`.
 
-    Only three kinds: bare clones directly in PRism's clone caches, this chat's own PR checkout, and
-    ordinary repos in a knowledge base or a chat.read_dirs folder. Anything else that looks like a repo
-    could be PR content shipping its own config (textconv, filters, sshCommand), so it's refused."""
+    Only the GIT_READ_REPO_TARGETS. Anything else that looks like a repo could be PR content shipping its
+    own config (textconv, filters, sshCommand), so it's refused."""
     for cache in (REPOS_DIR.resolve(), CHAT_REPOS_DIR.resolve()):
         if start != cache and start.is_relative_to(cache):
             bare = cache / start.relative_to(cache).parts[0]
@@ -3354,6 +3365,26 @@ def object_type(base: list[str], rev: str, env: dict, deadline: float) -> str | 
     return out.decode().strip() if code == 0 else None
 
 
+def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict, deadline: float) -> str:
+    """Every positional before `--` must name an object in the repo. Otherwise git would take it as a
+    working-tree path (`diff HEAD:a.txt server.pem`) that skipped the path checks. Returns the object type."""
+    _, names_path = check_rev(rev, allow_path)
+    if names_path:
+        kind = object_type(base, rev, env, deadline)
+        if kind is None:
+            raise GitReadRefused(f"{rev}: no such file at that revision")
+        return kind
+    kinds = []
+    for side in re.split(r"\.\.\.?", re.sub(r"\^[@!]$|\^-\d*$", "", rev)):
+        kind = object_type(base, side or "HEAD", env, deadline)
+        if kind is None:
+            raise GitReadRefused(f"{rev}: not a revision in this repo (put paths after --)")
+        if kind == "blob":
+            raise GitReadRefused(f"{rev}: reading a file by its object id is refused; use <rev>:<path>")
+        kinds.append(kind)
+    return kinds[-1]
+
+
 def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict, deadline: float) -> list[str]:
     """The full, checked git command line for one git-read call."""
     spec = GIT_READ_SPECS.get(subcommand)
@@ -3373,13 +3404,8 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
     blob_diff = False
     if spec.args != "patterns":
         for rev in positional:
-            _, names_path = check_rev(rev, allow_path=spec.args == "revs-or-paths")
-            if names_path and subcommand == "diff":
-                blob_diff = blob_diff or object_type(base, rev, env, deadline) == "blob"
-            if not names_path and spec.content:
-                for side in re.split(r"\.\.\.?", re.sub(r"\^[@!]$|\^-\d*$", "", rev)):
-                    if side and object_type(base, side, env, deadline) == "blob":
-                        raise GitReadRefused(f"{rev}: reading a file by its object id is refused; use <rev>:<path>")
+            kind = check_object_argument(rev, spec.args == "revs-or-paths", base, env, deadline)
+            blob_diff = blob_diff or (kind == "blob" and subcommand == "diff")
     if spec.args == "blame" and len(paths) != 1:
         raise GitReadRefused("blame needs exactly one file: git-read blame [options] [rev] -- <file>")
     paths = [check_user_path(path) for path in paths]
@@ -3475,6 +3501,11 @@ def git_read(args: list[str], cwd: Path, roots: list[Path]) -> tuple[bytes, bool
     if search_root_for(start, roots) is None:
         raise GitReadRefused(f"{repo_arg or start}: outside the folders this chat can read")
     git_dir, work_tree, prism_made = find_git_repo(start, cwd, roots)
+    if git_dir.parent == CHAT_REPOS_DIR.resolve():
+        try:  # a clone the chat still reads isn't pruned
+            (git_dir / CHAT_REPO_USED_MARKER).touch()
+        except OSError:
+            pass
     env = git_read_env(prism_made)
     base = ["git", f"--git-dir={git_dir}", *([f"--work-tree={work_tree}"] if work_tree else [])]
     for setting in GIT_READ_CONFIG + (GIT_READ_FETCH_CONFIG if prism_made else GIT_READ_LOCAL_CONFIG):
