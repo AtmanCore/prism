@@ -3218,7 +3218,27 @@ REV_RE = re.compile(r"^(?=[A-Za-z0-9@])(?:@|[A-Za-z0-9][A-Za-z0-9._/-]*)?"
                     r"(?:~\d*|\^\d*|\^\{(?:commit|tree)?\}|@\{(?:\d+|u|upstream|-\d+)\})*(?:\^[@!]|\^-\d*)?$")
 REF_PATTERN_RE = re.compile(r"^[A-Za-z0-9*?._/-]+$")
 # Signature placeholders run gpg; %(raw) prints the object itself, which can be a file a ref points to.
-UNSAFE_FORMAT_RE = re.compile(r"%G|%\(signature|%\(raw", re.I)
+UNSAFE_FORMAT_RE = re.compile(r"%G", re.I)
+# Ref-format atoms (for-each-ref, branch, tag) that print only names, ids, dates and messages. Anything else is
+# refused: `%(*raw)` on a tag that points at a blob prints the file, past every path check.
+FORMAT_ATOM_RE = re.compile(r"%\((\*?)([a-z-]+)")
+SAFE_FORMAT_ATOMS = frozenset({
+    "refname", "objectname", "objecttype", "subject", "body", "contents", "trailers", "authorname", "authoremail",
+    "authordate", "committername", "committeremail", "committerdate", "taggername", "taggeremail", "taggerdate",
+    "creatordate", "creator", "tagger", "author", "committer", "upstream", "push", "head", "symref", "align", "end",
+    "if", "then", "else", "color", "ahead-behind", "worktreepath", "describe", "is-base",
+})
+SAFE_DEREF_ATOMS = frozenset({"objectname", "objecttype"})
+
+
+def unsafe_format(value):
+    """Why a --format value is refused, or None. %G… (signatures) and any ref atom not on the safe list are out."""
+    if UNSAFE_FORMAT_RE.search(value):
+        return "signature placeholders aren't allowed"
+    for star, atom in FORMAT_ATOM_RE.findall(value.lower()):
+        if atom not in (SAFE_DEREF_ATOMS if star else SAFE_FORMAT_ATOMS):
+            return f"%({star}{atom}) isn't allowed; use names, ids, dates and messages"
+    return None
 # Settings in a repo's own config that would run a program during a read.
 GIT_READ_CONFIG = ("core.fsmonitor=false", "core.pager=cat", "log.showSignature=false", "diff.external=",
                    "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "protocol.allow=never",
@@ -3387,8 +3407,9 @@ def parse_git_read_options(spec: GitReadSpec, args: list[str]) -> tuple[list[str
             options.append(arg)
         else:
             raise GitReadRefused(f"{arg}: option not allowed here (see the list in your instructions)")
-        if UNSAFE_FORMAT_RE.search(value or ""):
-            raise GitReadRefused(f"{arg}: signature placeholders aren't allowed")
+        problem = unsafe_format(value or "")
+        if problem:
+            raise GitReadRefused(f"{arg}: {problem}")
     return options, positional, paths
 
 

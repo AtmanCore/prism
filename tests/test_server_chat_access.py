@@ -792,7 +792,7 @@ class TestGitRead:
         (("log", "--pathspec-from-file=.env"), "not allowed"), (("log", "--exclude=x"), "not allowed"),
         (("log", "-L", "1,2:.env"), "not allowed"), (("show", "-Ocat", "HEAD"), "not allowed"),
         (("log", "--format=%GS"), "signature"),
-        (("for-each-ref", "--format=%(raw)"), "signature"), (("log", "--author", "--output=x"), "not allowed"),
+        (("for-each-ref", "--format=%(raw)"), "isn't allowed"), (("log", "--author", "--output=x"), "not allowed"),
         (("rev-parse", "--git-dir"), "not allowed"), (("branch", "-D", "main"), "not allowed"),
         (("log", "HEAD:.env"), "not a revision"), (("log", ":/needle"), "not a revision"),
         (("cat-file", "-p", "HEAD"), "not a git-read subcommand"), (("grep", "x"), "not a git-read subcommand"),
@@ -1065,6 +1065,50 @@ class TestGitReadRevSyntax:
             srv.git_read(["show", "HEAD^{/:}:.netrc"], work, roots)
         out, _, code, _ = srv.git_read(["show", "HEAD:app.py"], work, roots)
         assert code == 0 and out.startswith(b"a\n")
+
+
+class TestGitReadRefFormats:
+    """A tag can point at a blob, so ref-format atoms that print object content must be refused."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        (work / ".env").write_text("SECRET=TAGGED\n")
+        (work / "app.py").write_text("a\n")
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+               "-c", "tag.gpgsign=false"]
+        subprocess.check_call(git + ["add", "-Af"])
+        subprocess.check_call(git + ["commit", "-qm", "init"])
+        with open(tmp_path / "blob", "w") as handle:
+            subprocess.check_call(git + ["rev-parse", "HEAD:.env"], stdout=handle)
+        blob = (tmp_path / "blob").read_text().strip()
+        subprocess.check_call(git + ["tag", "light", blob])
+        subprocess.check_call(git + ["tag", "-a", "-m", "note", "annotated", blob])
+        return work, [kb]
+
+    @pytest.mark.parametrize("command", ["for-each-ref", "tag", "branch"])
+    @pytest.mark.parametrize("fmt", ["%(*raw)", "%(raw)", "%(RAW)", "%(*contents)", "%(*body)", "%(*subject)",
+                                     "%(signature)", "%(objectsize)", "%(deltabase)", "x %(refname) %(*raw:size)"])
+    def test_content_atoms_are_refused(self, srv, repo, command, fmt):
+        work, roots = repo
+        with pytest.raises(srv.GitReadRefused, match="isn't allowed"):
+            srv.git_read([command, f"--format={fmt}"], work, roots)
+
+    @pytest.mark.parametrize("fmt", ["%(refname:short) %(objectname:short) %(objecttype)", "%(*objectname)",
+                                     "%(subject) %(taggername) %(creatordate)", "%(contents)"])
+    def test_name_and_message_atoms_still_work(self, srv, repo, fmt):
+        work, roots = repo
+        out, _, code, err = srv.git_read(["for-each-ref", f"--format={fmt}"], work, roots)
+        assert code == 0, err
+        assert b"SECRET" not in out
+
+    def test_unsafe_format_reasons(self, srv):
+        assert srv.unsafe_format("%GS") == "signature placeholders aren't allowed"
+        assert "%(*raw)" in srv.unsafe_format("%(*raw)")
+        assert srv.unsafe_format("%h %s %(refname)") is None
 
 
 class TestSearchSkipsSpecialFiles:
