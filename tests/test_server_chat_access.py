@@ -66,7 +66,7 @@ class TestChatReadDirs:
         assert {s["path"]: s["reason"] for s in skipped} == {
             str(tmp_path / "missing"): "doesn't exist or isn't a folder",
             "~": "too broad: it contains the home folder",
-            "/": "too broad: it contains the home folder",
+            "/": "a system folder",
             str(home.parent): "too broad: it contains the home folder",
         }
 
@@ -219,11 +219,13 @@ class TestRunChatClaudeArgs:
 
     def test_allows_only_named_read_commands(self, srv):
         allowed = srv.chat_allowed_tools()
-        for rule in ("Bash(gh pr diff:*)", "Bash(gh search:*)", "Bash(gh issue view:*)", "Bash(ls:*)", "Bash(cd:*)",
-                     f"Bash({srv.fetch_repo_command()}:*)", f"Bash({srv.search_files_command()}:*)",
+        for rule in ("Bash(gh pr diff:*)", "Bash(gh search:*)", "Bash(gh issue view:*)",
+                     f"Bash({srv.list_dir_command()}:*)", f"Bash({srv.fetch_repo_command()}:*)",
+                     f"Bash({srv.search_files_command()}:*)",
                      f"Bash({srv.git_read_command()}:*)"):
             assert rule in allowed
-        assert len(allowed) == len(srv.GH_READ_COMMANDS) + len(srv.SHELL_READ_COMMANDS) + 3
+        assert len(allowed) == len(srv.GH_READ_COMMANDS) + 4
+        assert not {"Bash(ls:*)", "Bash(cd:*)"} & set(allowed)
         assert not any(rule.startswith("Bash(git") for rule in allowed)
 
     def test_raw_git_is_denied_for_the_chat_only(self, srv):
@@ -253,12 +255,13 @@ class TestRunChatClaudeArgs:
         "cat /kb/.e*", "grep -r TOKEN /kb", "head /kb/.env", "python3 -c 1", "env",
         "git log --oneline -5", "git show HEAD:README.md", "git log -p -1 -- '.en?'",
         "git --git-dir=/x --work-tree=/etc diff --stat", "git status",
+        "ls -R /kb", "ls /kb/.ssh", "cd /kb", "cd /kb && ls", "tree /kb", "stat /kb/.env", "du -a /kb",
     ])
     def test_unsafe_commands_are_not_allowed(self, srv, command):
         assert _verdict(srv, command) != "allow"
 
     @pytest.mark.parametrize("command", [
-        "gh pr diff 3 -R o/r", "gh issue view 4 -R o/r", "ls -R /kb", "cd /kb",
+        "gh pr diff 3 -R o/r", "gh issue view 4 -R o/r",
     ])
     def test_read_commands_are_allowed(self, srv, command):
         assert _verdict(srv, command) == "allow"
@@ -266,6 +269,7 @@ class TestRunChatClaudeArgs:
     def test_helpers_are_allowed_exactly(self, srv):
         assert _verdict(srv, f"{srv.search_files_command()} -i token /kb") == "allow"
         assert _verdict(srv, f"{srv.fetch_repo_command()} o/r main") == "allow"
+        assert _verdict(srv, f"{srv.list_dir_command()} -R -a /kb") == "allow"
 
     @pytest.mark.parametrize("pattern", [".env*", ".docker/config.json", ".kube/config", ".gnupg/**",
                                          ".config/gcloud/**", ".pgpass", "*.tfstate", "*.tfstate.backup", "*.tfvars",
@@ -1048,7 +1052,7 @@ class TestGitReadRevSyntax:
             srv.git_read(args, work, roots)
 
     @pytest.mark.parametrize("args,expected", [
-        (["show", "HEAD^{tree}"], b"app.py"), (["show", "HEAD@{1}"], b"c1"), (["show", "main~2:app.py"], b"a\n0\n"),
+        (["ls-tree", "HEAD^{tree}"], b"app.py"), (["show", "HEAD@{1}"], b"c1"), (["show", "main~2:app.py"], b"a\n0\n"),
         (["show", "HEAD^{commit}"], b"c2"), (["show", "HEAD@{1}:app.py"], b"a\n0\n1\n"), (["show", "HEAD:sub/x"], b"x"),
         (["diff", "main~2:app.py", "HEAD:app.py"], b"+2"), (["log", "--oneline", "HEAD~2..HEAD"], b"c2"),
     ])
@@ -1144,7 +1148,7 @@ class TestChatSettingSources:
         assert srv.chat_setting_sources() == "user"
 
     @pytest.mark.parametrize("permissions", [
-        {"allow": ["mcp__jira__get_issue"]}, {"allow": []}, {"deny": ["Bash(rm:*)"]}, {"allow": ["Bash(ls:*)"]},
+        {"allow": ["mcp__jira__get_issue"]}, {"allow": []}, {"deny": ["Bash(rm:*)"]},
     ])
     def test_harmless_settings_keep_user(self, srv, permissions):
         self.write_settings(permissions)
@@ -1152,7 +1156,7 @@ class TestChatSettingSources:
 
     @pytest.mark.parametrize("permissions", [
         {"allow": ["Bash"]}, {"allow": ["Read"]}, {"allow": ["Bash(python:*)"]}, {"allow": ["WebFetch"]},
-        {"allow": ["mcp__x", "Bash(curl:*)"]}, {"additionalDirectories": ["/"]},
+        {"allow": ["mcp__x", "Bash(curl:*)"]}, {"additionalDirectories": ["/"]}, {"allow": ["Bash(ls:*)"]},
     ])
     def test_widening_settings_drop_user_settings(self, srv, permissions, caplog):
         self.write_settings(permissions)
@@ -1293,3 +1297,178 @@ class TestSearchSkipsSpecialFiles:
         matches, note = srv.search_files(re.compile("TOKEN"), [str(root / "pipe.md")], [root], time.monotonic() + 10)
         assert matches == [] and "not a regular file" in note
         assert time.monotonic() - started < 5
+
+
+class TestListDir:
+    """`server.py list-dir`, the chat's replacement for ls and cd."""
+
+    @pytest.fixture
+    def tree(self, srv, tmp_path):
+        kb = tmp_path / "kb"
+        (kb / "docs" / "deep").mkdir(parents=True)
+        (kb / "docs" / "api.md").write_text("x")
+        (kb / "docs" / "deep" / "more.md").write_text("x")
+        (kb / ".hidden.md").write_text("x")
+        (kb / ".env").write_text("x")
+        (kb / "deploy.pem").write_text("x")
+        (kb / ".ssh").mkdir()
+        (kb / ".ssh" / "notes").write_text("x")
+        (kb / ".git").mkdir()
+        (kb / ".git" / "config").write_text("x")
+        (kb / "clone.git").mkdir()
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        (outside / "notes.md").write_text("x")
+        (kb / "out-link.md").symlink_to(outside / "notes.md")
+        (kb / "out-dir").symlink_to(outside)
+        (kb / "env-link").symlink_to(kb / ".env")
+        (kb / "docs-link").symlink_to(kb / "docs")
+        return kb, outside
+
+    def _list(self, srv, paths, roots, recursive=False, hidden=False):
+        return srv.list_dirs(paths, roots, recursive, hidden, time.monotonic() + 30)
+
+    def test_lists_one_level_with_folder_slashes_and_skips_secrets_git_and_outside_links(self, srv, tree):
+        kb, _ = tree
+        lines, note = self._list(srv, [str(kb)], [kb.resolve()])
+        assert lines == ["docs/", "docs-link/"] and note == ""
+
+    def test_hidden_names_need_a(self, srv, tree):
+        kb, _ = tree
+        lines, _ = self._list(srv, [str(kb)], [kb.resolve()], hidden=True)
+        assert lines == [".hidden.md", "docs/", "docs-link/"]
+
+    def test_recursive_paths_are_relative_and_symlinked_folders_are_not_walked(self, srv, tree):
+        kb, _ = tree
+        lines, _ = self._list(srv, [str(kb)], [kb.resolve()], recursive=True, hidden=True)
+        assert lines == [".hidden.md", "docs/", "docs-link/", "docs/api.md", "docs/deep/", "docs/deep/more.md"]
+
+    @pytest.mark.parametrize("relative", [".env", ".ssh", ".ssh/notes", ".git", "clone.git", "env-link"])
+    def test_secret_and_git_targets_are_refused(self, srv, tree, relative):
+        kb, _ = tree
+        lines, note = self._list(srv, [str(kb / relative)], [kb.resolve()])
+        assert lines == [] and note
+
+    def test_paths_outside_the_roots_are_refused(self, srv, tree):
+        kb, outside = tree
+        lines, note = self._list(srv, [str(outside), "/", str(kb / "out-dir")], [kb.resolve()])
+        assert lines == [] and note.count("outside the folders this chat can read") == 3
+
+    def test_several_targets_get_headers(self, srv, tree):
+        kb, _ = tree
+        lines, _ = self._list(srv, [str(kb / "docs"), str(kb / "docs" / "deep")], [kb.resolve()])
+        assert lines == [f"{(kb / 'docs').resolve()}:", "api.md", "deep/", f"{(kb / 'docs' / 'deep').resolve()}:",
+                         "more.md"]
+
+    def test_stops_at_the_entry_cap(self, srv, tree, monkeypatch):
+        kb, _ = tree
+        monkeypatch.setattr(srv, "LIST_MAX_ENTRIES", 3)
+        lines, note = self._list(srv, [str(kb)], [kb.resolve()], recursive=True)
+        assert len(lines) == 3 and "stopped at 3 entries" in note
+
+    def test_stops_at_the_deadline(self, srv, tree):
+        kb, _ = tree
+        lines, note = srv.list_dirs([str(kb)], [kb.resolve()], True, False, time.monotonic() - 1)
+        assert lines == [] and "stopped after" in note
+
+    def test_cli_defaults_to_the_cwd(self, srv, tree, monkeypatch, capsys):
+        kb, _ = tree
+        srv.CONFIG["knowledge_bases"] = [_kb(kb)]
+        monkeypatch.chdir(kb / "docs")
+        assert srv.list_dir_cli(["-Ra"]) == 0
+        assert capsys.readouterr().out == "api.md\ndeep/\ndeep/more.md\n"
+
+    def test_cli_outside_the_roots(self, srv, tree, monkeypatch, capsys):
+        _, outside = tree
+        monkeypatch.chdir(outside)
+        assert srv.list_dir_cli([]) == 1
+        assert "outside the folders this chat can read" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("args", [["-l"], ["-Rx"], ["--all"]])
+    def test_cli_bad_flags(self, srv, capsys, args):
+        assert srv.list_dir_cli(args) == 2 and "usage:" in capsys.readouterr().err
+
+    def test_ls_and_cd_are_denied_and_list_dir_is_in_the_prompt(self, srv):
+        assert {"Bash(ls:*)", "Bash(cd:*)"} <= set(srv.CHAT_EXTRA_DENY)
+        text = srv.chat_access_section(PR)
+        assert f"{srv.list_dir_command()} [-R] [-a]" in text and "`ls -R`" not in text
+        assert srv.SECRET_OUTPUT_STATEMENT in text
+
+
+class TestGitReadLsTreeFilter:
+    @pytest.fixture
+    def repo(self, srv, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        for name in (".env", ".kube/config", "id_rsa", "sub/id_rsa", "sub/ok.py", "app.py", "deploy/.ssh/known"):
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_text("x\n")
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(git + ["add", "-A"])
+        subprocess.check_call(git + ["commit", "-qm", "one"])
+        return work, [kb]
+
+    def _names(self, srv, repo, *args):
+        work, roots = repo
+        out, _, code, err = srv.git_read(list(args), work, roots)
+        assert code == 0, err
+        return out.decode().splitlines()
+
+    def test_recursive_names(self, srv, repo):
+        assert self._names(srv, repo, "ls-tree", "-r", "--name-only", "HEAD") == ["app.py", "sub/ok.py"]
+
+    def test_long_and_plain_entries_keep_their_columns(self, srv, repo):
+        long = self._names(srv, repo, "ls-tree", "-l", "HEAD")
+        assert [line.split("\t")[1] for line in long] == [".kube", "app.py", "deploy", "sub"]
+        assert all(len(line.split("\t")[0].split()) == 4 for line in long)
+        plain = self._names(srv, repo, "ls-tree", "-r", "HEAD")
+        assert [line.split("\t")[1] for line in plain] == ["app.py", "sub/ok.py"]
+
+    def test_folder_tree_paths_are_judged_with_the_folder(self, srv, repo):
+        assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:sub") == ["ok.py"]
+        assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:deploy") == []
+        assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:") == [".kube", "app.py", "deploy", "sub"]
+
+    def test_odd_names_come_out_unquoted(self, srv, repo):
+        work, _ = repo
+        (work / "tab\tname.md").write_text("x\n")
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(git + ["add", "-A"])
+        subprocess.check_call(git + ["commit", "-qm", "two"])
+        work_out, _, _, _ = srv.git_read(["ls-tree", "--name-only", "HEAD"], work, repo[1])
+        assert b"tab\tname.md\n" in work_out and b'"' not in work_out
+
+    def test_subtree_ids_and_show_of_a_folder_are_refused(self, srv, repo):
+        work, roots = repo
+        sub = _git_output(["git", "-C", str(work), "rev-parse", "HEAD:deploy"]).strip()
+        with pytest.raises(srv.GitReadRefused, match="tree id"):
+            srv.git_read(["ls-tree", "-r", sub], work, roots)
+        for rev in ("HEAD^{tree}", "HEAD:"):
+            with pytest.raises(srv.GitReadRefused, match="use ls-tree"):
+                srv.git_read(["show", rev], work, roots)
+
+
+class TestSystemFoldersAndNewSecretNames:
+    @pytest.mark.parametrize("folder", ["/", "/etc", "/var", "/usr", "/dev", "/dev/fd", "/proc/self", "/sys/x"])
+    def test_system_folders_are_refused(self, srv, folder):
+        assert srv.read_dir_problem(Path(folder)) == "a system folder"
+
+    def test_a_link_to_a_system_folder_is_refused(self, srv, tmp_path):
+        (tmp_path / "etc-link").symlink_to("/etc")
+        assert srv.read_dir_problem(tmp_path / "etc-link") == "a system folder"
+
+    def test_an_ordinary_folder_is_fine(self, srv, tmp_path):
+        (tmp_path / "docs").mkdir()
+        assert srv.read_dir_problem(tmp_path / "docs") is None
+
+    @pytest.mark.parametrize("parts", [(".flaskenv",), ("app", "secrets.toml"), ("fn", "local.settings.json"),
+                                       ("wp-config.php",), ("k8s", ".dockerconfigjson")])
+    def test_new_secret_names(self, srv, parts):
+        assert srv.is_secret_path(parts)
+        assert f"Read(//**/{parts[-1]})" in srv.CHAT_EXTRA_DENY
+
+    @pytest.mark.parametrize("parts", [("flaskenv.md",), ("secrets.toml.md",), ("settings.json",),
+                                       ("wp-config-sample.md",), ("dockerconfig.md",)])
+    def test_lookalikes_are_not_secret(self, srv, parts):
+        assert not srv.is_secret_path(parts)

@@ -2623,13 +2623,20 @@ SECRET_FILE_PATTERNS = (
     ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
     ".config/gcloud/**", ".config/doctl/**", "_netrc", ".yarnrc", ".terraform/**", ".claude/settings.local.json",
     ".my.cnf", ".cargo/credentials*", "*.tfrc.json", ".terraformrc",
-    "*.keytab",
+    "*.keytab", ".flaskenv", "secrets.toml", "local.settings.json", "wp-config.php", ".dockerconfigjson",
+)
+# One statement of what the chat sees of secret files; the prompt, docs/usage.md and docs/safety.md repeat it.
+SECRET_OUTPUT_STATEMENT = (
+    "Secret files' contents never appear. Their names are left out of `git-read`, `list-dir` and "
+    "`search-files` output, `git-read log` skips commits that only touch secret files, and a Read-tool "
+    "denial names a file only when the agent asked for that file."
 )
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
 # Files are read with the Read tool, which is path-scoped and honours the secret rules; shell readers such as
 # cat or grep -r are not (a glob or a recursive search reaches .env). find, rg, sed, python and env can run programs.
-SHELL_READ_COMMANDS = ("cd", "ls")
+# Listing goes through `server.py list-dir` too, so no shell command's path handling has to be trusted.
+SHELL_LISTERS = ("ls", "cd", "tree", "du", "stat", "file")
 
 
 # Only for the chat, which can read beyond the PR checkout. "//" anchors a rule at the filesystem root,
@@ -2643,7 +2650,7 @@ SHELL_FILE_READERS = (
     "wc",  # --files0-from=<file> prints the file's contents in its error
 )
 CHAT_EXTRA_DENY = (
-    [f"Bash({command}:*)" for command in SHELL_FILE_READERS]
+    [f"Bash({command}:*)" for command in SHELL_FILE_READERS + SHELL_LISTERS]
     + [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
     + ["Bash(gh pr checkout:*)", "Grep", "Glob"]  # search-files replaces them; they'd walk past secret rules
     # Raw git can't be made safe by matching its text (pathspec globs, --work-tree, -c ...), and Claude Code
@@ -2659,9 +2666,9 @@ _WARNED_READ_DIRS: set[str] = set()
 
 
 def chat_allowed_tools() -> list[str]:
-    """The only commands the chat may run: gh and listing reads, and PRism's fetch-repo, search-files, git-read."""
-    helpers = (fetch_repo_command(), search_files_command(), git_read_command())
-    return [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS + helpers]
+    """The only commands the chat may run: gh reads, and PRism's fetch-repo, search-files, list-dir, git-read."""
+    helpers = (fetch_repo_command(), search_files_command(), list_dir_command(), git_read_command())
+    return [f"Bash({command}:*)" for command in GH_READ_COMMANDS + helpers]
 
 
 _WARNED_CHAT_SETTINGS: set[str] = set()
@@ -2692,6 +2699,8 @@ def chat_setting_sources() -> str:
         log.warning("~/.claude/settings.json allows %s%s, which would widen the agent chat; the chat runs "
                     "without your settings files", ", ".join(widening[:5]) or "no extra commands",
                     " and extra folders" if extra_dirs else "")
+    # Verified with a real `claude -p --setting-sources ""`: ~/.claude/settings.json is skipped (a plugin
+    # only it enables doesn't load). TestChatSettingSources.test_chat_command_uses_it pins the argv.
     return ""
 
 
@@ -2725,7 +2734,14 @@ def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
     return present, unreadable
 
 
+SYSTEM_DIRS = ("/", "/etc", "/var", "/root", "/usr", "/private/etc", "/private/var", "/proc", "/sys", "/dev")
+SYSTEM_TREES = ("/proc", "/sys", "/dev")  # nothing under these is a folder of documents
+
+
 def read_dir_problem(path: Path) -> str | None:
+    path = path.resolve()
+    if any(path == Path(d) for d in SYSTEM_DIRS) or any(path.is_relative_to(d) for d in SYSTEM_TREES):
+        return "a system folder"
     if not path.is_dir():
         return "not mounted in the container" if IN_DOCKER else "doesn't exist or isn't a folder"
     home = Path.home().resolve()
@@ -2823,7 +2839,8 @@ def chat_access_section(pr: dict) -> str:
     lines = ["- This PR's checkout: the current directory.", *chat_kb_lines(pr), *chat_folder_lines()]
     lines += [
         "- GitHub, read-only: `gh pr view|diff|checks <n> -R <owner>/<name>`, `gh pr list -R <owner>/<name>`, "
-        "`gh issue view|list -R <owner>/<name>`, `gh search prs|issues|code|repos ...`.",
+        "`gh issue view|list -R <owner>/<name>`, `gh search prs|issues|code|repos ...` (scope it with "
+        "`repo:<owner>/<name>` in the query, not -R).",
         f"- Another repo's code: run `{fetch} <owner>/<name> [branch|tag|full 40-character sha|pull/<n>/head]`. "
         "PRism fetches it into its own clone cache and prints the path, the commit and how to read it with "
         f"`{git_read_command()} --repo <path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: "
@@ -2831,7 +2848,10 @@ def chat_access_section(pr: dict) -> str:
         "(unused clones are deleted), run the fetch command again. Never clone or fetch anywhere else.",
         "",
         "How to read (everything else is denied, so don't try):",
-        "- Files in these folders: the Read tool. List folders with `ls` (`ls -R`) and `cd` into them.",
+        "- Files in these folders: the Read tool. List a folder with "
+        f"`{list_dir_command()} [-R] [-a] [path ...]` (default: the current directory; `-R` recursive, `-a` "
+        f"hidden names too; folders end in `/`; stops at {LIST_MAX_ENTRIES} entries). Not ls, cd, find or tree: "
+        "they're denied, so use absolute paths.",
         f"- Search file contents: `{search_files_command()} [-i] <regex> [path ...]` (Python regex; default path "
         "is the current directory). It searches only these folders, skips secrets, `.git`, binary and big files, "
         f"and stops at {SEARCH_MAX_MATCHES} matches. Not cat, grep, head or tail: they're denied.",
@@ -2839,8 +2859,9 @@ def chat_access_section(pr: dict) -> str:
         "`git` itself (denied). Subcommands: " + ", ".join(f"`{s}`" for s in GIT_READ_SPECS) + ". `--repo` "
         "can only be: " + "; ".join(GIT_READ_REPO_TARGETS) + ". Anything else is refused. Revisions go before "
         "`--` and must exist in the repo; paths are relative to the repo's top and go after `--`. Common "
-        "options are allowed; anything else is refused with a one-line reason. Secret files are left out of "
-        "its output, and reading one by name or blob id is refused: use `<rev>:<path>`.",
+        "options are allowed; anything else is refused with a one-line reason. Reading a secret file by name "
+        "or a file by blob id is refused: use `<rev>:<path>`.",
+        "- " + SECRET_OUTPUT_STATEMENT,
         "- GitHub: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
         "",
         "Rules for these:",
@@ -3177,6 +3198,83 @@ def search_files_cli(args: list[str]) -> int:
     return 0 if matches or not note else 1
 
 
+LIST_MAX_ENTRIES = 2000
+LIST_BUDGET_SEC = 30
+
+
+def list_dir_command() -> str:
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'server.py'))} list-dir"
+
+
+def listable(entry: Path, root: Path, roots: list[Path]) -> bool:
+    """Shown by list-dir: not .git, not secret by the name as given or where it points, and inside the roots."""
+    if skip_search_dir(entry.name) or is_secret_path(entry.relative_to(root).parts):
+        return False
+    real = entry.resolve()
+    real_root = search_root_for(real, roots)
+    return real_root is not None and not is_secret_path_anywhere(real.relative_to(real_root).parts)
+
+
+def list_target(target: Path, root: Path, roots: list[Path], recursive: bool, hidden: bool, deadline: float,
+                lines: list[str]) -> str:
+    """Append `target`'s entries (relative to it, folders with a trailing /) to `lines`; a note if it stopped."""
+    if not target.is_dir():
+        lines.append(target.name)
+        return ""
+    folders = [target]
+    while folders:
+        folder = folders.pop(0)
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if time.monotonic() >= deadline:
+                return f"stopped after {LIST_BUDGET_SEC}s: narrow the path"
+            path = Path(entry.path)
+            if (not hidden and entry.name.startswith(".")) or not listable(path, root, roots):
+                continue
+            is_folder = entry.is_dir()
+            lines.append(str(path.relative_to(target)) + ("/" if is_folder else ""))
+            if len(lines) >= LIST_MAX_ENTRIES:
+                return f"stopped at {LIST_MAX_ENTRIES} entries: narrow the path"
+            if recursive and is_folder and not entry.is_symlink():
+                folders.append(path)
+    return ""
+
+
+def list_dirs(paths: list[str], roots: list[Path], recursive: bool, hidden: bool,
+              deadline: float) -> tuple[list[str], str]:
+    targets, errors = search_targets(paths, roots)
+    lines: list[str] = []
+    notes = list(errors)
+    for target, root in targets:
+        if len(targets) > 1:
+            lines.append(f"{target}:")
+        note = list_target(target, root, roots, recursive, hidden, deadline, lines)
+        if note:
+            notes.append(note)
+            break
+    return lines[:LIST_MAX_ENTRIES], "; ".join(notes)
+
+
+def list_dir_cli(args: list[str]) -> int:
+    """`server.py list-dir [-R] [-a] [path ...]`: the chat agent's way to list folders."""
+    flags = set()
+    while args and args[0].startswith("-") and args[0] != "-":
+        if not set(args[0][1:]) <= {"R", "a"} or len(args[0]) < 2:
+            print("usage: server.py list-dir [-R] [-a] [path ...]", file=sys.stderr)
+            return 2
+        flags |= set(args[0][1:])
+        args = args[1:]
+    roots = [Path(d).resolve() for d in chat_add_dirs()]
+    lines, note = list_dirs(args, roots, "R" in flags, "a" in flags, time.monotonic() + LIST_BUDGET_SEC)
+    print("\n".join(lines) if lines else "(empty)")
+    if note:
+        print(f"note: {note}", file=sys.stderr)
+    return 0 if lines or not note else 1
+
+
 # The only repos git-read reads (find_git_repo); docs/usage.md and docs/safety.md use the same words.
 GIT_READ_REPO_TARGETS = (
     "this chat's own PR checkout (the default: the current folder)",
@@ -3481,8 +3579,17 @@ def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict
             raise GitReadRefused(f"{rev}: not a revision in this repo (put paths after --)")
         if kind == "blob":
             raise GitReadRefused(f"{rev}: reading a file by its object id is refused; use <rev>:<path>")
+        if kind == "tree" and not is_root_tree(side, base, env, deadline):
+            # Inside a subtree, paths lose their folders, so `.ssh/**` no longer matches.
+            raise GitReadRefused(f"{rev}: a folder by its tree id is refused; use <rev> -- <folder>")
         kinds.append(kind)
     return kinds[-1]
+
+
+def is_root_tree(rev: str, base: list[str], env: dict, deadline: float) -> bool:
+    """`<commit>^{tree}`: a commit's whole tree, where full paths (and so the secret rules) still apply."""
+    match = re.fullmatch(r"(.+)\^\{tree\}", rev)
+    return bool(match) and object_type(base, match.group(1), env, deadline) in ("commit", "tag")
 
 
 def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict, deadline: float) -> list[str]:
@@ -3509,6 +3616,8 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
             kind = check_object_argument(rev, spec.args == "revs-or-paths", base, env, deadline,
                                          allow_folder=subcommand == "ls-tree")
             blob_diff = blob_diff or (kind == "blob" and subcommand == "diff")
+            if kind == "tree" and subcommand == "show":
+                raise GitReadRefused(f"{rev}: show of a folder lists names unfiltered; use ls-tree")
     if spec.args == "blame" and len(paths) != 1:
         raise GitReadRefused("blame needs exactly one file: git-read blame [options] [rev] -- <file>")
     paths = [check_user_path(path) for path in paths]
@@ -3518,7 +3627,8 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
     elif spec.pathspec:
         paths = [f":(literal){path}" for path in paths] + secret_exclude_pathspecs()
     safety = (["--no-ext-diff", "--no-textconv"] if subcommand in ("log", "show", "diff")
-              else ["--no-textconv"] if subcommand == "blame" else [])
+              else ["--no-textconv"] if subcommand == "blame"
+              else ["-z"] if subcommand == "ls-tree" else [])  # NUL-separated, so names can be filtered
     return [subcommand, *spec.prefix, *safety, *options, *positional, *(["--", *paths] if paths else [])]
 
 
@@ -3616,7 +3726,26 @@ def git_read(args: list[str], cwd: Path, roots: list[Path]) -> tuple[bytes, bool
     deadline = time.monotonic() + GIT_READ_BUDGET_SEC
     base += filter_overrides(base, env, deadline)
     command = build_git_read(args[0], args[1:], base, env, deadline)
-    return run_capped(base + command, env, deadline, GIT_READ_MAX_BYTES, cwd=work_tree or git_dir)
+    out, truncated, code, err = run_capped(base + command, env, deadline, GIT_READ_MAX_BYTES, cwd=work_tree or git_dir)
+    if args[0] == "ls-tree":
+        positional = parse_git_read_options(GIT_READ_SPECS["ls-tree"], args[1:])[1]
+        out = filter_ls_tree(out, positional[0] if positional else "",
+                             bool({"--name-only", "--name-status"} & set(command)))
+    return out, truncated, code, err
+
+
+def filter_ls_tree(out: bytes, tree_ish: str, names_only: bool) -> bytes:
+    """Drop secret names from `ls-tree -z` output and turn the NULs back into lines. For `<rev>:<folder>`,
+    entries are relative to the folder, so each is checked as folder + "/" + entry."""
+    folder = tree_ish.partition(":")[2]
+    kept = []
+    for record in out.decode(errors="replace").split("\0"):
+        if not record:
+            continue
+        path = record if names_only else record.partition("\t")[2]
+        if not is_secret_path_anywhere(PurePosixPath(folder, path).parts):
+            kept.append(record)
+    return ("\n".join(kept) + ("\n" if kept else "")).encode()
 
 
 def git_read_cli(args: list[str]) -> int:
@@ -4324,12 +4453,14 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["fetch-repo"], ["git-read"], ["search-files"]):
+    if sys.argv[1:2] in (["fetch-repo"], ["git-read"], ["search-files"], ["list-dir"]):
         stop_children_on_signals()
     if sys.argv[1:2] == ["fetch-repo"]:
         sys.exit(fetch_repo_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["git-read"]:
         sys.exit(git_read_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["list-dir"]:
+        sys.exit(list_dir_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["search-files"]:
         sys.exit(search_files_cli(sys.argv[2:]))
     main()
