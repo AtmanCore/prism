@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -36,7 +37,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
@@ -2474,7 +2475,7 @@ def build_chat_prompt(pr: dict, key: str, run_id: str, data: dict) -> str:
         verdict=data.get("verdict") or "n/a", summary=data.get("summary") or "",
         findings=json.dumps(slim, indent=1),
         decisions="\n".join(map(decision_line, ds)) if ds else "None yet.",
-        access=chat_access_section(pr))
+        access=chat_access_section(pr), git_read=git_read_command())
 
 
 COMPACT_PROMPT = ("/compact This session will be used to discuss the review with the reviewer. Keep every "
@@ -2618,34 +2619,11 @@ SECRET_FILE_PATTERNS = (
     ".kube/config", ".git/config", "*.git/config", ".ssh/**", ".aws/**", ".gnupg/**", ".config/gh/**",
     ".config/gcloud/**",
 )
-# No cat-file (reads any object by id) or ls-files (ls-tree lists the same files).
-GIT_READ_SUBCOMMANDS = ("log", "show", "diff", "ls-tree", "status", "blame", "rev-parse", "show-ref", "for-each-ref",
-                        "merge-base")
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
 # Files are read with the Read tool, which is path-scoped and honours the secret rules; shell readers such as
 # cat or grep -r are not (a glob or a recursive search reaches .env). find, rg, sed, python and env can run programs.
 SHELL_READ_COMMANDS = ("cd", "ls")
-# `git --git-dir=* log *` would also match `git --git-dir=x push ... log`, so these are denied explicitly.
-GIT_WRITE_SUBCOMMANDS = ("push", "fetch", "pull", "commit", "reset", "checkout", "switch", "branch", "tag", "config",
-                         "remote", "gc", "update-ref", "worktree", "clone", "submodule", "rm", "mv", "add", "apply",
-                         "am", "merge", "rebase", "cherry-pick", "revert", "clean", "stash", "restore", "notes",
-                         "replace", "prune", "repack", "filter-branch", "grep")
-# Options that make an allowed git read write a file, run a program or read a file outside git (blame
-# --contents, diff --no-index, --ignore-revs-file, --pathspec-from-file). Prefixes, because git accepts any
-# unambiguous abbreviation (--outp=x). `-c` is only dangerous before the subcommand, so it's handled apart.
-GIT_UNSAFE_OPTIONS = ("-O", "--con", "--no-i", "--exec", "--out", "--open", "--ext", "--ignore-revs", "--pathspec-f",
-                      "--exclude")
-
-
-def secret_fragments() -> list[str]:
-    """SECRET_FILE_PATTERNS as substrings, so a git command naming a secret path (`show HEAD:.env`) is denied."""
-    return list(dict.fromkeys(p.replace("/**", "/").strip("*") for p in SECRET_FILE_PATTERNS))
-
-
-def git_dir_rules(subcommands: tuple[str, ...]) -> list[str]:
-    """`git --git-dir=<bare clone> <subcommand> ...` rules, with and without arguments."""
-    return [rule for sub in subcommands for rule in (f"Bash(git --git-dir=* {sub})", f"Bash(git --git-dir=* {sub} *)")]
 
 
 # Only for the chat, which can read beyond the PR checkout. "//" anchors a rule at the filesystem root,
@@ -2662,11 +2640,9 @@ CHAT_EXTRA_DENY = (
     [f"Bash({command}:*)" for command in SHELL_FILE_READERS]
     + [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
     + ["Bash(gh pr checkout:*)"]
-    + git_dir_rules(GIT_WRITE_SUBCOMMANDS)
-    + [f"Bash(git * {option}*)" for option in GIT_UNSAFE_OPTIONS]
-    + ["Bash(git -c*)", "Bash(git --git-dir=* -c*)"]
-    + ["Bash(git blame * -S*)", "Bash(git --git-dir=* blame * -S*)"]  # blame -S reads a revs file; log -S is fine
-    + [f"Bash(git * *{fragment}*)" for fragment in secret_fragments()]
+    # Raw git can't be made safe by matching its text (pathspec globs, --work-tree, -c ...), and Claude Code
+    # auto-approves some git reads; the chat reads git only through `server.py git-read`.
+    + ["Bash(git:*)"]
 )
 # GitHub owners are letters, digits and single hyphens, so `owner__name` can't be read two ways.
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/[A-Za-z0-9_.-]{1,100}$")
@@ -2677,10 +2653,9 @@ _WARNED_READ_DIRS: set[str] = set()
 
 
 def chat_allowed_tools() -> list[str]:
-    """The only commands the chat may run: git, gh and listing reads, fetch-repo and search-files."""
-    git_rules = [f"Bash(git {sub}:*)" for sub in GIT_READ_SUBCOMMANDS] + git_dir_rules(GIT_READ_SUBCOMMANDS)
-    return (git_rules + [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS]
-            + [f"Bash({fetch_repo_command()}:*)", f"Bash({search_files_command()}:*)"])
+    """The only commands the chat may run: gh and listing reads, and PRism's fetch-repo, search-files, git-read."""
+    helpers = (fetch_repo_command(), search_files_command(), git_read_command())
+    return [f"Bash({command}:*)" for command in GH_READ_COMMANDS + SHELL_READ_COMMANDS + helpers]
 
 
 def contains_prism_folder(path: Path) -> bool:
@@ -2812,19 +2787,20 @@ def chat_access_section(pr: dict) -> str:
         "`gh issue view|list -R <owner>/<name>`, `gh search prs|issues|code|repos ...`.",
         f"- Another repo's code: run `{fetch} <owner>/<name> [branch|tag|full 40-character sha|pull/<n>/head]`. "
         "PRism fetches it into its own clone cache and prints the path, the commit and how to read it with "
-        "`git --git-dir=<path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: files download on "
-        "demand. Abbreviated SHAs can't be fetched. If a fetched clone's folder is gone (unused clones are "
-        "deleted), run the fetch command again. Never clone or fetch anywhere else.",
+        f"`{git_read_command()} --repo <path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: "
+        "files download on demand. Abbreviated SHAs can't be fetched. If a fetched clone's folder is gone "
+        "(unused clones are deleted), run the fetch command again. Never clone or fetch anywhere else.",
         "",
         "How to read (everything else is denied, so don't try):",
         "- Files in these folders: the Read tool. List folders with `ls` (`ls -R`) and `cd` into them.",
         f"- Search file contents: `{search_files_command()} [-i] <regex> [path ...]` (Python regex; default path "
         "is the current directory). It searches only these folders, skips secrets, `.git`, binary and big files, "
         f"and stops at {SEARCH_MAX_MATCHES} matches. Not cat, grep, head or tail: they're denied.",
-        "- Git: `git " + "|".join(GIT_READ_SUBCOMMANDS) + "`, in the current directory or as "
-        "`git --git-dir=<path> <subcommand>` for a bare clone (other repos: `show <commit>:<file>`, `log`, "
-        "`ls-tree`). No `git -C`, `-c`, `cat-file`, `--output`, `--contents`, `--no-index` or `git grep`, and no "
-        "git command naming a secret file.",
+        f"- Git: only `{git_read_command()} [--repo <path>] <subcommand> [options] [revs] [-- paths]`, never "
+        "`git` itself (denied). Subcommands: " + ", ".join(f"`{s}`" for s in GIT_READ_SPECS) + ". `--repo` is "
+        "a repo or bare clone in these folders (default: the current one); paths are relative to its top and "
+        "go after `--`. Common options are allowed; anything else is refused with a one-line reason. Secret files "
+        "are left out of its output, and reading one by name or blob id is refused: use `<rev>:<path>`.",
         "- GitHub: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
         "",
         "Rules for these:",
@@ -2886,11 +2862,14 @@ def run_until(cmd: list[str], cwd: Path | None, deadline: float) -> str:
         raise subprocess.TimeoutExpired(cmd, 0)
     proc = subprocess.Popen(cmd, cwd=cwd, env=child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
+    _CLI_CHILDREN.append(proc)
     try:
         out, err = proc.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
         stop_process(proc)
         raise
+    finally:
+        _CLI_CHILDREN.remove(proc)
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:4])} failed ({proc.returncode}): {err.strip()[:800]}")
     return out
@@ -3007,7 +2986,7 @@ def fetch_repo_cli(args: list[str]) -> int:
         print(f"error: {repo}: couldn't write PRism's clone cache ({exc.strerror or exc}).", file=sys.stderr)
         return 1
     target = sha or "HEAD"
-    git = f"git --git-dir={shlex.quote(str(dest))}"
+    git = f"{git_read_command()} --repo {shlex.quote(str(dest))}"
     print(f"fetched {repo} into {dest}" + (f"; {ref} is commit {sha}" if sha else " (default branch is HEAD)"))
     print("read it with:")
     for read in (f"log --oneline -20 {target}", f"ls-tree -r --name-only {target}", f"show {target}:<file>"):
@@ -3026,8 +3005,9 @@ def search_files_command() -> str:
 
 
 def is_secret_path(parts: tuple[str, ...]) -> bool:
-    """Whether a path (as parts relative to a search root) matches SECRET_FILE_PATTERNS.
+    """Whether a path (as parts relative to a search root) matches SECRET_FILE_PATTERNS, ignoring case.
     `dir/**` patterns match the folder anywhere in the path; the others must match the path's end."""
+    parts = tuple(part.lower() for part in parts)
     for pattern in SECRET_FILE_PATTERNS:
         is_dir_pattern = pattern.endswith("/**")
         base = pattern[:-3] if is_dir_pattern else pattern
@@ -3138,6 +3118,318 @@ def search_files_cli(args: list[str]) -> int:
     if note:
         print(f"note: {note}", file=sys.stderr)
     return 0 if matches or not note else 1
+
+
+GIT_READ_BUDGET_SEC = 60  # well under the Bash tool's 2-minute default
+GIT_READ_MAX_BYTES = 400_000
+DIFF_FLAGS = frozenset({
+    "--stat", "--shortstat", "--numstat", "--summary", "--name-only", "--name-status", "-p", "-u", "--patch",
+    "--no-patch", "-s", "-w", "--ignore-all-space", "-b", "--ignore-space-change", "--ignore-blank-lines",
+    "--word-diff", "--no-color", "--color=never", "-M", "--find-renames", "--no-renames", "--minimal",
+    "--patience", "--histogram", "--full-index", "--abbrev", "--no-abbrev",
+})
+DIFF_VALUES = frozenset({"-U", "--unified", "--diff-filter", "--stat", "--abbrev", "--word-diff"})
+SEPARATE_VALUE_OPTIONS = frozenset({"-n", "--max-count", "--skip", "--since", "--after", "--until", "--before",
+                                    "--author", "--committer", "--grep", "-S", "-G", "-L", "--sort", "--points-at",
+                                    "--match"})
+LOG_VALUES = frozenset({"-n", "--max-count", "--skip", "--since", "--after", "--until", "--before", "--author",
+                        "--committer", "--grep", "-S", "-G", "--format", "--pretty", "--date"})
+
+
+class GitReadSpec:
+    """What one git-read subcommand accepts. `args` says what its non-option arguments are."""
+
+    def __init__(self, flags=(), values=(), args: str = "revs", numeric: bool = False, pathspec: bool = False,
+                 content: bool = False, prefix: tuple[str, ...] = (), separate=None):
+        self.flags, self.values, self.args = frozenset(flags), frozenset(values), args
+        # Options whose value may be the next argument. Others need `--opt=value`: git treats a separate word
+        # after an optional-value option as a revision or path, which must go through the checks below.
+        self.separate = self.values & SEPARATE_VALUE_OPTIONS if separate is None else frozenset(separate)
+        self.numeric, self.pathspec, self.content, self.prefix = numeric, pathspec, content, prefix
+
+
+GIT_READ_SPECS = {
+    "log": GitReadSpec(DIFF_FLAGS | {"--oneline", "--graph", "--decorate", "--no-decorate", "--all", "--branches",
+                                     "--tags", "--first-parent", "--no-merges", "--merges", "--reverse",
+                                     "-c", "--cc", "-m", "--date-order", "--topo-order", "--abbrev-commit",
+                                     "--full-history", "-i", "--regexp-ignore-case", "-E", "--extended-regexp",
+                                     "-F", "--fixed-strings", "--all-match"},
+                       DIFF_VALUES | LOG_VALUES, numeric=True, pathspec=True, content=True),
+    "show": GitReadSpec(DIFF_FLAGS | {"--oneline", "--decorate", "--no-decorate", "-c", "--cc", "-m",
+                                      "--abbrev-commit", "--first-parent"},
+                        DIFF_VALUES | {"--format", "--pretty", "--date"}, args="revs-or-paths", pathspec=True,
+                        content=True),
+    "diff": GitReadSpec(DIFF_FLAGS | {"--cached", "--staged", "--merge-base"}, DIFF_VALUES,
+                        args="revs-or-paths", pathspec=True, content=True),
+    "ls-tree": GitReadSpec({"-r", "-t", "-d", "-l", "--long", "--name-only", "--name-status", "--full-tree",
+                            "--full-name", "--abbrev"}, {"--abbrev"}, args="revs-or-paths"),
+    "blame": GitReadSpec({"-w", "-M", "-C", "-e", "-s", "-l", "-t", "-f", "-n", "--porcelain", "--line-porcelain",
+                          "--show-email", "--show-name", "--show-number", "--root"}, {"-L", "--date"}, args="blame"),
+    "rev-parse": GitReadSpec({"--abbrev-ref", "--short", "--verify", "-q", "--quiet", "--symbolic-full-name",
+                              "--show-toplevel", "--is-bare-repository", "--is-inside-work-tree"}, {"--short"}),
+    "merge-base": GitReadSpec({"--all", "--is-ancestor", "--fork-point", "--octopus"}),
+    "status": GitReadSpec({"-s", "--short", "-b", "--branch", "--long", "--porcelain"},
+                          {"--porcelain", "--untracked-files", "-u"}, args="paths", pathspec=True),
+    "branch": GitReadSpec({"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose"},
+                          {"--sort", "--format", "--contains", "--merged", "--no-merged", "--points-at"},
+                          args="patterns", prefix=("--list",)),
+    "tag": GitReadSpec(set(), {"-n", "--sort", "--format", "--contains", "--merged", "--no-merged", "--points-at"},
+                       args="patterns", prefix=("--list",), separate={"--sort", "--points-at"}),
+    "shortlog": GitReadSpec({"-s", "--summary", "-n", "--numbered", "-e", "--email", "--no-merges", "--all"},
+                            {"--since", "--after", "--until", "--before", "--author"}, pathspec=True),
+    "show-ref": GitReadSpec({"--heads", "--tags", "--head", "-d", "--dereference", "-s", "--hash", "--abbrev"},
+                            {"--abbrev", "--hash"}, args="patterns"),
+    "for-each-ref": GitReadSpec(set(), {"--format", "--sort", "--count", "--contains", "--merged", "--no-merged",
+                                        "--points-at"}, args="patterns"),
+    "describe": GitReadSpec({"--tags", "--all", "--long", "--always", "--first-parent", "--contains"},
+                            {"--abbrev", "--match"}),
+}
+REV_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@{}^~!-]*$")
+REF_PATTERN_RE = re.compile(r"^[A-Za-z0-9*?._/-]+$")
+# Signature placeholders run gpg; %(raw) prints the object itself, which can be a file a ref points to.
+UNSAFE_FORMAT_RE = re.compile(r"%G|%\(signature|%\(raw", re.I)
+# Settings in a repo's own config that would run a program during a read.
+GIT_READ_CONFIG = ("core.fsmonitor=false", "core.pager=cat", "log.showSignature=false", "diff.external=",
+                   "core.hooksPath=/dev/null")
+
+
+class GitReadRefused(ValueError):
+    pass
+
+
+def git_read_command() -> str:
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'server.py'))} git-read"
+
+
+def secret_exclude_pathspecs() -> list[str]:
+    """SECRET_FILE_PATTERNS as exclude pathspecs, so git itself leaves those files out of what it prints."""
+    return [f":(exclude,glob,icase)**/{pattern}" for pattern in SECRET_FILE_PATTERNS]
+
+
+def find_git_repo(start: Path, roots: list[Path]) -> tuple[Path, Path | None]:
+    """(git dir, work tree or None if bare) for `start` or the nearest parent that's a repo, inside the roots."""
+    for candidate in (start, *start.parents):
+        if search_root_for(candidate, roots) is None:
+            break
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return dot_git, candidate
+        if dot_git.is_file():
+            pointer = dot_git.read_text(errors="replace").strip()
+            if pointer.startswith("gitdir:"):
+                return (candidate / pointer[len("gitdir:"):].strip()).resolve(), candidate
+        if (candidate / "HEAD").is_file() and (candidate / "objects").is_dir() and (candidate / "refs").is_dir():
+            return candidate, None
+    raise GitReadRefused(f"{start}: not a git repo in the folders this chat can read")
+
+
+def user_path_problem(path: str) -> str | None:
+    if not path or path.startswith((":", "/", "~")) or any(c in path for c in "*?[\\"):
+        return "paths must be plain paths relative to the repo's top (no globs, no ':' magic, not absolute)"
+    if ".." in PurePosixPath(path).parts:
+        return "paths can't leave the repo ('..')"
+    if is_secret_path_anywhere(PurePosixPath(path).parts) or any(skip_search_dir(p) for p in PurePosixPath(path).parts):
+        return "secret files are off limits"
+    return None
+
+
+def check_user_path(path: str) -> str:
+    problem = user_path_problem(path)
+    if problem:
+        raise GitReadRefused(f"{path}: {problem}")
+    return path
+
+
+def check_rev(rev: str, allow_path: bool) -> tuple[str, bool]:
+    """A revision argument, and whether it names a path (`<rev>:<path>`)."""
+    if allow_path and ":" in rev:
+        name, _, path = rev.partition(":")
+        if not REV_RE.match(name):
+            raise GitReadRefused(f"{rev}: not a revision")
+        if path:
+            check_user_path(path)
+        return rev, True
+    if not REV_RE.match(rev):
+        raise GitReadRefused(f"{rev}: not a revision (put paths after --)")
+    return rev, False
+
+
+def parse_git_read_options(spec: GitReadSpec, args: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """(options, positional arguments before --, paths after --), refusing any option not on the spec's list."""
+    options, positional, paths = [], [], []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            paths = args[index:]
+            break
+        if not arg.startswith("-") or arg == "-":
+            positional.append(arg)
+            continue
+        name, has_value, value = arg.partition("=")
+        if arg in spec.flags:
+            options.append(arg)
+        elif has_value and name in spec.values:
+            options.append(arg)
+        elif arg in spec.separate and index < len(args) and not args[index].startswith("-"):
+            value = args[index]
+            index += 1
+            options += [arg, value]
+        elif len(arg) > 2 and not arg.startswith("--") and arg[:2] in spec.values:
+            value = arg[2:]
+            options.append(arg)
+        elif spec.numeric and re.fullmatch(r"-\d+", arg):
+            options.append(arg)
+        else:
+            raise GitReadRefused(f"{arg}: option not allowed here (see the list in your instructions)")
+        if UNSAFE_FORMAT_RE.search(value or ""):
+            raise GitReadRefused(f"{arg}: signature placeholders aren't allowed")
+    return options, positional, paths
+
+
+def object_type(base: list[str], rev: str, env: dict, deadline: float) -> str | None:
+    peeled = rev if ":" in rev else f"{rev}^{{}}"  # `^{}` after `<rev>:<path>` would be read as part of the path
+    out, _, code, _ = run_capped(base + ["cat-file", "-t", peeled], env, deadline, 200)
+    return out.decode().strip() if code == 0 else None
+
+
+def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict, deadline: float) -> list[str]:
+    """The full, checked git command line for one git-read call."""
+    spec = GIT_READ_SPECS.get(subcommand)
+    if spec is None:
+        raise GitReadRefused(f"{subcommand}: not a git-read subcommand ({', '.join(GIT_READ_SPECS)})")
+    options, positional, paths = parse_git_read_options(spec, args)
+    if spec.args == "blame" and not paths and positional:
+        paths = [positional.pop()]
+    if spec.args == "paths":
+        paths, positional = positional + paths, []
+    if spec.args == "patterns":
+        for pattern in positional:
+            if not REF_PATTERN_RE.match(pattern):
+                raise GitReadRefused(f"{pattern}: not a ref pattern")
+        if paths:
+            raise GitReadRefused(f"{subcommand} takes no paths")
+    blob_diff = False
+    if spec.args != "patterns":
+        for rev in positional:
+            _, names_path = check_rev(rev, allow_path=spec.args == "revs-or-paths")
+            if names_path and subcommand == "diff":
+                blob_diff = blob_diff or object_type(base, rev, env, deadline) == "blob"
+            if not names_path and spec.content:
+                for side in re.split(r"\.\.\.?", re.sub(r"\^[@!]$|\^-\d*$", "", rev)):
+                    if side and object_type(base, side, env, deadline) == "blob":
+                        raise GitReadRefused(f"{rev}: reading a file by its object id is refused; use <rev>:<path>")
+    if spec.args == "blame" and len(paths) != 1:
+        raise GitReadRefused("blame needs exactly one file: git-read blame [options] [rev] -- <file>")
+    paths = [check_user_path(path) for path in paths]
+    if blob_diff:  # two checked `<rev>:<path>` files; git refuses pathspecs here
+        if paths:
+            raise GitReadRefused("diff of two <rev>:<path> files takes no other paths")
+    elif spec.pathspec:
+        paths = [f":(literal){path}" for path in paths] + secret_exclude_pathspecs()
+    safety = ["--no-ext-diff", "--no-textconv"] if subcommand in ("log", "show", "diff") else []
+    return [subcommand, *spec.prefix, *safety, *options, *positional, *(["--", *paths] if paths else [])]
+
+
+def git_read_env(git_dir: Path) -> dict:
+    """child_env() minus anything that redirects git, with system and (except partial clones) global config off."""
+    env = {k: v for k, v in child_env().items() if not k.startswith("GIT_") or k == "GIT_TERMINAL_PROMPT"}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
+    promisor = (git_dir / "config").is_file() and "promisor = true" in (git_dir / "config").read_text(errors="replace")
+    if not promisor:  # PRism's blobless clones download files on demand with your credential helper
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env
+
+
+_CLI_CHILDREN: list[subprocess.Popen] = []
+
+
+def stop_children_on_signals() -> None:
+    """In a helper run by the chat agent: on SIGTERM or SIGINT, stop the git child first, then exit."""
+    def handler(signum, frame):
+        for proc in list(_CLI_CHILDREN):
+            stop_process(proc)
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handler)
+
+
+def kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_capped(cmd: list[str], env: dict, deadline: float, cap: int, cwd: Path | None = None):
+    """(stdout up to `cap` bytes, truncated?, exit code, stderr) for `cmd` in its own process group."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(cmd, 0)
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=err, start_new_session=True)
+        _CLI_CHILDREN.append(proc)
+        timer = threading.Timer(remaining, kill_process_group, args=(proc,))
+        timer.start()
+        try:
+            out = proc.stdout.read(cap + 1)
+            truncated = len(out) > cap
+            if truncated:
+                kill_process_group(proc)
+            proc.stdout.close()
+            proc.wait()
+        finally:
+            timer.cancel()
+            _CLI_CHILDREN.remove(proc)
+        timed_out = time.monotonic() >= deadline and proc.returncode != 0 and not truncated
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, remaining)
+        err.seek(0)
+        return out[:cap], truncated, proc.returncode, err.read().decode(errors="replace")
+
+
+def git_read(args: list[str], cwd: Path, roots: list[Path]) -> tuple[bytes, bool, int, str]:
+    repo_arg = None
+    if args[:1] == ["--repo"] and len(args) > 1:
+        repo_arg, args = args[1], args[2:]
+    elif args[:1] and args[0].startswith("--repo="):
+        repo_arg, args = args[0].split("=", 1)[1], args[1:]
+    if not args or args[0].startswith("-"):
+        raise GitReadRefused("usage: git-read [--repo <path>] <subcommand> [options] [revs] [-- paths]; no git "
+                             "options (-C, -c, --git-dir, --work-tree ...) before the subcommand")
+    start = Path(os.path.expanduser(repo_arg)).resolve() if repo_arg else cwd.resolve()
+    if search_root_for(start, roots) is None:
+        raise GitReadRefused(f"{repo_arg or start}: outside the folders this chat can read")
+    git_dir, work_tree = find_git_repo(start, roots)
+    env = git_read_env(git_dir)
+    base = ["git", f"--git-dir={git_dir}", *([f"--work-tree={work_tree}"] if work_tree else [])]
+    for setting in GIT_READ_CONFIG:
+        base += ["-c", setting]
+    deadline = time.monotonic() + GIT_READ_BUDGET_SEC
+    command = build_git_read(args[0], args[1:], base, env, deadline)
+    return run_capped(base + command, env, deadline, GIT_READ_MAX_BYTES, cwd=work_tree or git_dir)
+
+
+def git_read_cli(args: list[str]) -> int:
+    """`server.py git-read [--repo <path>] <subcommand> ...`: the chat agent's only way to run git."""
+    try:
+        out, truncated, code, err = git_read(args, Path.cwd(), [Path(d).resolve() for d in chat_add_dirs()])
+    except GitReadRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except subprocess.TimeoutExpired:
+        print(f"error: git gave up after {GIT_READ_BUDGET_SEC}s; narrow the revs or paths", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(out)
+    sys.stdout.flush()
+    if truncated:
+        print(f"note: output cut at {GIT_READ_MAX_BYTES // 1000} KB; narrow the revs or paths", file=sys.stderr)
+    if code and not truncated:
+        print(err.strip()[:800] or f"git exited {code}", file=sys.stderr)
+    return 0 if truncated else code
 
 
 def run_chat_claude(wt: Path, prompt: str, session: str | None, fork: bool = False) -> dict | None:
@@ -3826,8 +4118,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] in (["fetch-repo"], ["git-read"], ["search-files"]):
+        stop_children_on_signals()
     if sys.argv[1:2] == ["fetch-repo"]:
         sys.exit(fetch_repo_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["git-read"]:
+        sys.exit(git_read_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["search-files"]:
         sys.exit(search_files_cli(sys.argv[2:]))
     main()

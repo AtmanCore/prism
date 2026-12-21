@@ -6,6 +6,7 @@ import fnmatch
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -181,15 +182,15 @@ class TestRunChatClaudeArgs:
 
     def test_allows_only_named_read_commands(self, srv):
         allowed = srv.chat_allowed_tools()
-        for rule in ("Bash(git log:*)", "Bash(git --git-dir=* show *)", "Bash(gh pr diff:*)", "Bash(gh search:*)",
-                     "Bash(gh issue view:*)", "Bash(ls:*)", "Bash(cd:*)",
-                     f"Bash({srv.fetch_repo_command()}:*)", f"Bash({srv.search_files_command()}:*)"):
+        for rule in ("Bash(gh pr diff:*)", "Bash(gh search:*)", "Bash(gh issue view:*)", "Bash(ls:*)", "Bash(cd:*)",
+                     f"Bash({srv.fetch_repo_command()}:*)", f"Bash({srv.search_files_command()}:*)",
+                     f"Bash({srv.git_read_command()}:*)"):
             assert rule in allowed
-        for command in ("python", "env", "find", "rg", "sed", "cat", "head", "tail", "grep", "wc", "git grep",
-                        "git cat-file", "git ls-files", "git --git-dir=* cat-file",
-                        "git --git-dir=* push", "gh api", "curl"):
-            assert not any(rule.startswith(f"Bash({command} ") or rule.startswith(f"Bash({command}:")
-                           for rule in allowed)
+        assert len(allowed) == len(srv.GH_READ_COMMANDS) + len(srv.SHELL_READ_COMMANDS) + 3
+        assert not any(rule.startswith("Bash(git") for rule in allowed)
+
+    def test_raw_git_is_denied_for_the_chat_only(self, srv):
+        assert "Bash(git:*)" in srv.CHAT_EXTRA_DENY and "Bash(git:*)" not in srv.denied_tools()
 
     @pytest.mark.parametrize("reader", ["cat", "head", "tail", "grep", "rg", "cut", "nl", "strings", "awk", "sed"])
     def test_shell_file_readers_are_denied(self, srv, reader):
@@ -213,16 +214,14 @@ class TestRunChatClaudeArgs:
         "git --git-dir=/w/chat-repos/o__r.git show HEAD:.netrc", "git --git-dir=/x push origin main",
         "git --git-dir=/x config core.sshCommand sh", "git --git-dir=/x grep -n foo HEAD", "git -C /x log",
         "cat /kb/.e*", "grep -r TOKEN /kb", "head /kb/.env", "python3 -c 1", "env",
+        "git log --oneline -5", "git show HEAD:README.md", "git log -p -1 -- '.en?'",
+        "git --git-dir=/x --work-tree=/etc diff --stat", "git status",
     ])
     def test_unsafe_commands_are_not_allowed(self, srv, command):
         assert _verdict(srv, command) != "allow"
 
     @pytest.mark.parametrize("command", [
-        "git log --oneline -5", "git diff --stat origin/main...HEAD", "git show HEAD:README.md",
-        "git --git-dir=/w/chat-repos/o__r.git show abc:src/app.py",
-        "git --git-dir=/w/x.git ls-tree -r --name-only HEAD",
-        "git blame -L 1,20 app.py", "gh pr diff 3 -R o/r", "ls -R /kb", "git log -c", "git log -S needle",
-        "git log -c --oneline -3", "git log -p -S token_ttl -- src/auth.py", "git show HEAD:src/keys.py",
+        "gh pr diff 3 -R o/r", "gh issue view 4 -R o/r", "ls -R /kb", "cd /kb",
     ])
     def test_read_commands_are_allowed(self, srv, command):
         assert _verdict(srv, command) == "allow"
@@ -237,13 +236,6 @@ class TestRunChatClaudeArgs:
                                          "*.git/config"])
     def test_secret_patterns(self, srv, pattern):
         assert f"Read(//**/{pattern})" in srv.CHAT_EXTRA_DENY
-
-    def test_git_secret_rules_come_from_the_secret_patterns(self, srv):
-        fragments = srv.secret_fragments()
-        assert {".env", ".pem", "id_rsa", ".tfvars", ".ssh/", ".git/config"} <= set(fragments)
-        assert len(fragments) == len(set(fragments))
-        assert all(f"Bash(git * *{f}*)" in srv.CHAT_EXTRA_DENY for f in fragments)
-
 
 class TestChatAccessSection:
     @pytest.fixture
@@ -651,3 +643,170 @@ class TestSearchFiles:
         text = srv.chat_access_section(PR)
         assert "the Read tool" in text and f"{srv.search_files_command()} [-i] <regex>" in text
         assert "show <commit>:<file>" in text and "Not cat, grep, head or tail" in text
+
+
+def _git_output(args: list[str]) -> str:
+    """git's stdout via Popen: conftest blocks subprocess.run, which check_output uses."""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    return proc.communicate()[0]
+
+
+class TestGitRead:
+    """`server.py git-read`, run against real git repos with committed secrets."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        files = {".env": "SECRET=one\n", "cfg/.env.local": "SECRET=two\n", "certs/server.pem": "SECRET pem\n",
+                 ".ssh/id": "SECRET ssh\n", "app.py": "print('hello')\n"}
+        for name, text in files.items():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_text(text)
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(git + ["add", "-A"])
+        subprocess.check_call(git + ["commit", "-qm", "one"])
+        (work / ".env").write_text("SECRET=one\nSECRET=three\n")
+        (work / "app.py").write_text("print('hello')\nprint('again')\n")
+        subprocess.check_call(git + ["commit", "-qam", "two"])
+        (work / ".env").write_text("SECRET=uncommitted\n")
+        subprocess.check_call(["git", "clone", "-q", "--bare", str(work), str(kb / "repo.git")])
+        blob = _git_output(git + ["rev-parse", "HEAD:.env"]).strip()
+        return {"kb": kb, "work": work, "bare": kb / "repo.git", "blob": blob, "roots": [kb]}
+
+    def _read(self, srv, repo, *args, cwd=None):
+        out, truncated, code, err = srv.git_read(list(args), cwd or repo["work"], repo["roots"])
+        return out.decode(), code, err
+
+    @pytest.mark.parametrize("args", [
+        ("log", "-p"), ("log", "-p", "--all"), ("log", "--stat"), ("log", "--name-only"), ("show", "HEAD"),
+        ("show", "HEAD~1"), ("show", "HEAD", "--stat"), ("diff", "HEAD~1", "HEAD"), ("diff", "HEAD~1"), ("diff",),
+        ("diff", "HEAD~1:", "HEAD:"), ("status", "--short"), ("shortlog", "-s", "HEAD"), ("log", "-p", "--", "cfg"),
+        ("log", "-p", "--", "'.env'"), ("show", "HEAD", "--", "certs"),
+    ])
+    def test_committed_and_local_secrets_are_left_out(self, srv, repo, args):
+        out, code, err = self._read(srv, repo, *args)
+        assert code == 0, err
+        assert "SECRET" not in out
+
+    def test_normal_content_still_shows(self, srv, repo):
+        assert self._read(srv, repo, "show", "HEAD:app.py")[0] == "print('hello')\nprint('again')\n"
+        assert "+print('again')" in self._read(srv, repo, "log", "-p", "-n", "1", "--", "app.py")[0]
+        assert "+print('again')" in self._read(srv, repo, "diff", "HEAD~1:app.py", "HEAD:app.py")[0]
+        assert "hello" in self._read(srv, repo, "blame", "-L", "1,1", "HEAD", "--", "app.py")[0]
+        assert "app.py" in self._read(srv, repo, "ls-tree", "-r", "--name-only", "HEAD")[0]
+        assert self._read(srv, repo, "rev-parse", "--abbrev-ref", "HEAD")[0] == "main\n"
+
+    def test_bare_clones_work_and_leave_secrets_out(self, srv, repo):
+        out, code, _ = self._read(srv, repo, "--repo", str(repo["bare"]), "log", "-p")
+        assert code == 0 and "print('again')" in out and "SECRET" not in out
+        out, code, _ = self._read(srv, repo, f"--repo={repo['bare']}", "show", "HEAD:app.py")
+        assert code == 0 and "again" in out
+
+    def test_finds_the_repo_from_a_subfolder(self, srv, repo):
+        assert self._read(srv, repo, "show", "HEAD:app.py", cwd=repo["work"] / "cfg")[1] == 0
+
+    @pytest.mark.parametrize("args,reason", [
+        (("log", "-p", "--", ".en?"), "no globs"), (("log", "-p", "--", ".e*"), "no globs"),
+        (("log", "-p", "--", ":(glob).env"), "no globs"), (("log", "--", "/etc/passwd"), "not absolute"),
+        (("log", "--", "../x"), "leave the repo"), (("log", "--", ".git/config"), "off limits"),
+        (("show", "HEAD:.env"), "off limits"), (("show", "HEAD:cfg/.env.local"), "off limits"),
+        (("show", "HEAD:.ENV"), "off limits"), (("show", "HEAD:certs/server.pem"), "off limits"),
+        (("blame", "--", ".env"), "off limits"), (("blame", ".env"), "off limits"),
+        (("--work-tree=/etc", "diff", "--stat"), "no git options"), (("-C", "/", "log"), "no git options"),
+        (("-c", "core.pager=sh", "log"), "no git options"), (("--git-dir=/x", "log"), "no git options"),
+        (("log", "--output=x"), "not allowed"), (("log", "--outp=x"), "not allowed"),
+        (("diff", "--no-index", "a", "b"), "not allowed"), (("diff", "--ext-diff"), "not allowed"),
+        (("blame", "--contents", ".env", "app.py"), "not allowed"), (("blame", "-S", "revs", "app.py"), "not allowed"),
+        (("blame", "--ignore-revs-file=.env", "app.py"), "not allowed"),
+        (("log", "--pathspec-from-file=.env"), "not allowed"), (("log", "--exclude=x"), "not allowed"),
+        (("log", "-L", "1,2:.env"), "not allowed"), (("show", "-Ocat", "HEAD"), "not allowed"),
+        (("log", "--format=%GS"), "signature"),
+        (("for-each-ref", "--format=%(raw)"), "signature"), (("log", "--author", "--output=x"), "not allowed"),
+        (("rev-parse", "--git-dir"), "not allowed"), (("branch", "-D", "main"), "not allowed"),
+        (("log", "HEAD:.env"), "not a revision"), (("log", ":/needle"), "not a revision"),
+        (("cat-file", "-p", "HEAD"), "not a git-read subcommand"), (("grep", "x"), "not a git-read subcommand"),
+        (("push",), "not a git-read subcommand"), (("diff", "HEAD~1:app.py", "HEAD:app.py", "--", "x"), "no other"),
+    ])
+    def test_bypasses_are_refused(self, srv, repo, args, reason):
+        with pytest.raises(srv.GitReadRefused, match=reason):
+            self._read(srv, repo, *args)
+
+    @pytest.mark.parametrize("command", ["show", "log", "diff"])
+    def test_blob_ids_are_refused(self, srv, repo, command):
+        for blob in (repo["blob"], repo["blob"][:10]):
+            with pytest.raises(srv.GitReadRefused, match="object id"):
+                self._read(srv, repo, command, blob)
+
+    def test_repos_outside_the_roots_are_refused(self, srv, repo, tmp_path):
+        with pytest.raises(srv.GitReadRefused, match="outside the folders"):
+            self._read(srv, repo, "--repo", str(tmp_path), "log")
+        (repo["kb"] / "plain").mkdir()
+        with pytest.raises(srv.GitReadRefused, match="not a git repo"):
+            self._read(srv, repo, "--repo", str(repo["kb"] / "plain"), "log")
+
+    def test_branch_and_tag_only_list(self, srv, repo):
+        assert self._read(srv, repo, "branch", "newbranch")[1] == 0
+        assert "newbranch" not in _git_output(["git", "-C", str(repo["work"]), "branch"])
+        assert self._read(srv, repo, "tag", "v1")[1] == 0
+        assert _git_output(["git", "-C", str(repo["work"]), "tag"]) == ""
+
+    def test_output_is_capped(self, srv, repo, monkeypatch):
+        monkeypatch.setattr(srv, "GIT_READ_MAX_BYTES", 20)
+        out, truncated, _, _ = srv.git_read(["log", "-p"], repo["work"], repo["roots"])
+        assert truncated and len(out) == 20
+
+    def test_env_turns_off_config_and_redirects(self, srv, repo, monkeypatch):
+        monkeypatch.setenv("GIT_DIR", "/etc")
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.pager=sh'")
+        env = srv.git_read_env(repo["work"] / ".git")
+        assert "GIT_DIR" not in env and "GIT_CONFIG_PARAMETERS" not in env
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert env["GIT_PAGER"] == "cat"
+
+    def test_partial_clones_keep_the_credential_helper(self, srv, repo):
+        config = repo["bare"] / "config"
+        config.write_text(config.read_text() + "[remote \"origin\"]\n\tpromisor = true\n")
+        assert "GIT_CONFIG_GLOBAL" not in srv.git_read_env(repo["bare"])
+
+    def test_cli_reads_with_the_chat_roots(self, srv, repo, monkeypatch, capsys):
+        srv.CONFIG["knowledge_bases"] = [_kb(repo["kb"])]
+        monkeypatch.chdir(repo["work"])
+        assert srv.git_read_cli(["show", "HEAD:app.py"]) == 0
+        assert capsys.readouterr().out == "print('hello')\nprint('again')\n"
+        assert srv.git_read_cli(["show", "HEAD:.env"]) == 2
+        assert capsys.readouterr().err == "error: .env: secret files are off limits\n"
+
+    def test_prompt_and_fetch_output_point_to_git_read(self, srv, fake_run, capsys):
+        text = srv.chat_access_section(PR)
+        assert f"{srv.git_read_command()} [--repo <path>]" in text and "never `git` itself" in text
+        assert all(f"`{name}`" in text for name in srv.GIT_READ_SPECS)
+        srv.fetch_repo_cli(["other/lib"])
+        assert f"{srv.git_read_command()} --repo " in capsys.readouterr().out
+
+
+class TestHelperSignals:
+    def test_sigterm_stops_the_git_child(self, srv, tmp_path):
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        srv._CLI_CHILDREN.append(child)
+        try:
+            srv.stop_children_on_signals()
+            with pytest.raises(SystemExit) as exit_info:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            assert exit_info.value.code == 128 + signal.SIGTERM and child.poll() is not None
+        finally:
+            srv._CLI_CHILDREN.remove(child)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    def test_run_capped_refuses_a_passed_deadline(self, srv):
+        with pytest.raises(subprocess.TimeoutExpired):
+            srv.run_capped(["git", "--version"], {}, time.monotonic() - 1, 100)
+
+    def test_run_capped_stops_at_the_deadline(self, srv, tmp_path):
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            srv.run_capped(["sh", "-c", "sleep 30 & sleep 30"], dict(os.environ), time.monotonic() + 1, 100)
+        assert time.monotonic() - started < 10
