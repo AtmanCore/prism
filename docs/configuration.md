@@ -86,7 +86,7 @@ The knowledge-base fields are described in [knowledge-bases.md](knowledge-bases.
 ```
 
 - `~` and paths relative to the PRism folder work. Each entry must be an existing folder.
-- It must be a list (a single string is accepted with a warning). Your home folder itself, `/`, any folder that contains your home folder, and hidden folders in it (`~/.config`, `~/.ssh`, …) are refused. Refused and missing entries are skipped with a warning in the log, and the agent is told why.
+- It must be a list (a single string is accepted with a warning). Your home folder itself, `/`, any folder that contains your home folder, hidden folders in it (`~/.config`, `~/.ssh`, …), and PRism's own folder or any folder containing it (it holds `config.json`, `.env` and your chats) are refused. A knowledge base that contains PRism's folder isn't given to the chat either (reviews still read it). Refused and missing entries are skipped with a warning in the log, and the agent is told why.
 - Access is read-only. `.env`, private keys and credential files stay blocked inside these folders too.
 - **In Docker**, paths must be container paths: mount the folder in `docker-compose.override.yml` (for example `~/code/shared-lib:/home/prism/src/shared-lib:ro`) and list `/home/prism/src/shared-lib`.
 - Restart after editing (`./restart.sh`, or restart the container).

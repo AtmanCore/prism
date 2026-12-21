@@ -2612,27 +2612,35 @@ SESSION_UNUSABLE_RE = re.compile(r"No conversation found|prompt is too long|cont
 
 
 SECRET_FILE_PATTERNS = (
-    ".env", ".env.local", ".env.*.local", ".env.production", ".env.prod", ".env.development", ".env.dev",
-    ".env.staging", ".env.test", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
     "id_ed25519*", "credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
-    ".npmrc", ".pypirc", ".pgpass", "*.tfstate", "*.tfstate.backup", ".docker/config.json", ".kube/config",
-    ".ssh/**", ".aws/**", ".gnupg/**", ".config/gh/**", ".config/gcloud/**",
+    ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
+    ".kube/config", ".git/config", "*.git/config", ".ssh/**", ".aws/**", ".gnupg/**", ".config/gh/**",
+    ".config/gcloud/**",
 )
-GIT_READ_SUBCOMMANDS = ("log", "show", "diff", "ls-tree", "ls-files", "status", "blame", "rev-parse", "cat-file",
-                        "show-ref", "for-each-ref", "merge-base")
+# No cat-file (reads any object by id) or ls-files (ls-tree lists the same files).
+GIT_READ_SUBCOMMANDS = ("log", "show", "diff", "ls-tree", "status", "blame", "rev-parse", "show-ref", "for-each-ref",
+                        "merge-base")
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
 # Files are read with the Read tool, which is path-scoped and honours the secret rules; shell readers such as
 # cat or grep -r are not (a glob or a recursive search reaches .env). find, rg, sed, python and env can run programs.
-SHELL_READ_COMMANDS = ("cd", "ls", "wc")
+SHELL_READ_COMMANDS = ("cd", "ls")
 # `git --git-dir=* log *` would also match `git --git-dir=x push ... log`, so these are denied explicitly.
 GIT_WRITE_SUBCOMMANDS = ("push", "fetch", "pull", "commit", "reset", "checkout", "switch", "branch", "tag", "config",
                          "remote", "gc", "update-ref", "worktree", "clone", "submodule", "rm", "mv", "add", "apply",
                          "am", "merge", "rebase", "cherry-pick", "revert", "clean", "stash", "restore", "notes",
                          "replace", "prune", "repack", "filter-branch", "grep")
 # Options that make an allowed git read write a file, run a program or read a file outside git (blame
-# --contents, diff --no-index). Prefixes, because git accepts any unambiguous abbreviation (--outp=x).
-GIT_UNSAFE_OPTIONS = ("-c", "-O", "--con", "--no-i", "--exec", "--out", "--open", "--ext")
+# --contents, diff --no-index, --ignore-revs-file, --pathspec-from-file). Prefixes, because git accepts any
+# unambiguous abbreviation (--outp=x). `-c` is only dangerous before the subcommand, so it's handled apart.
+GIT_UNSAFE_OPTIONS = ("-O", "--con", "--no-i", "--exec", "--out", "--open", "--ext", "--ignore-revs", "--pathspec-f",
+                      "--exclude")
+
+
+def secret_fragments() -> list[str]:
+    """SECRET_FILE_PATTERNS as substrings, so a git command naming a secret path (`show HEAD:.env`) is denied."""
+    return list(dict.fromkeys(p.replace("/**", "/").strip("*") for p in SECRET_FILE_PATTERNS))
 
 
 def git_dir_rules(subcommands: tuple[str, ...]) -> list[str]:
@@ -2648,6 +2656,7 @@ SHELL_FILE_READERS = (
     "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack", "cut", "nl", "strings", "tac", "rev",
     "od", "hexdump", "xxd", "base64", "fold", "paste", "column", "uniq", "tr", "sort", "awk", "sed", "diff",
     "cmp", "comm", "find", "more", "less", "bat", "jq", "yq", "zcat", "gzcat", "bzcat", "xzcat", "zgrep",
+    "wc",  # --files0-from=<file> prints the file's contents in its error
 )
 CHAT_EXTRA_DENY = (
     [f"Bash({command}:*)" for command in SHELL_FILE_READERS]
@@ -2655,7 +2664,12 @@ CHAT_EXTRA_DENY = (
     + ["Bash(gh pr checkout:*)"]
     + git_dir_rules(GIT_WRITE_SUBCOMMANDS)
     + [f"Bash(git * {option}*)" for option in GIT_UNSAFE_OPTIONS]
+    + ["Bash(git -c*)", "Bash(git --git-dir=* -c*)"]
+    + ["Bash(git blame * -S*)", "Bash(git --git-dir=* blame * -S*)"]  # blame -S reads a revs file; log -S is fine
+    + [f"Bash(git * *{fragment}*)" for fragment in secret_fragments()]
 )
+# GitHub owners are letters, digits and single hyphens, so `owner__name` can't be read two ways.
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/[A-Za-z0-9_.-]{1,100}$")
 CHAT_FETCH_BUDGET_SEC = 90  # stays under the Bash tool's 2-minute default, with room to stop git
 CHAT_REPO_MAX_AGE_SEC = 14 * 86400
 CHAT_REPO_USED_MARKER = "prism-last-used"
@@ -2669,18 +2683,32 @@ def chat_allowed_tools() -> list[str]:
             + [f"Bash({fetch_repo_command()}:*)", f"Bash({search_files_command()}:*)"])
 
 
+def contains_prism_folder(path: Path) -> bool:
+    """Whether `path` is PRism's own folder or its data folder, or contains one (config, .env, chats)."""
+    path = path.resolve()
+    return ROOT.resolve().is_relative_to(path) or DATA.resolve().is_relative_to(path)
+
+
 def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
-    """Every configured KB folder that exists, and the KBs whose folder is missing."""
-    present, missing = [], []
+    """KB folders the chat may read, and the KBs it can't (missing, or too broad), each with why."""
+    present, unreadable = [], []
     for kb in CONFIG.get("knowledge_bases", []):
         if not kb.get("path"):
             continue
         path = xpath(kb["path"])
-        if path.is_dir():
-            present.append(path)
+        name = kb.get("name") or kb.get("id")
+        if not path.is_dir():
+            reason = "not mounted in this container" if IN_DOCKER else "folder missing"
+        elif contains_prism_folder(path):
+            reason = "it contains PRism's own folder, so the chat can't read it"
+            if str(path) not in _WARNED_READ_DIRS:
+                _WARNED_READ_DIRS.add(str(path))
+                log.warning("knowledge base %s at %s contains PRism's own folder; the chat won't read it", name, path)
         else:
-            missing.append({"name": kb.get("name") or kb.get("id"), "path": str(path)})
-    return present, missing
+            present.append(path)
+            continue
+        unreadable.append({"name": name, "path": str(path), "reason": reason})
+    return present, unreadable
 
 
 def read_dir_problem(path: Path) -> str | None:
@@ -2689,6 +2717,8 @@ def read_dir_problem(path: Path) -> str | None:
     home = Path.home().resolve()
     if home.is_relative_to(path):
         return "too broad: it contains the home folder"
+    if contains_prism_folder(path):
+        return "it is or contains PRism's own folder (config, .env, chats)"
     if path.is_relative_to(home) and path.relative_to(home).parts[0].startswith("."):
         return "inside a hidden folder of the home folder (settings and credentials live there)"
     return None
@@ -2758,8 +2788,7 @@ def chat_kb_lines(pr: dict) -> list[str]:
             service_dir = kb_service_dir(kb, service)
             if service_dir:
                 lines.append(f"    - {service} docs: `{service_dir}/`")
-    where = "not mounted in this container" if IN_DOCKER else "folder missing"
-    lines += [f"  - **{m['name']}**: configured at `{m['path']}`, but {where}" for m in missing]
+    lines += [f"  - **{m['name']}**: configured at `{m['path']}`, but {m['reason']}" for m in missing]
     return lines
 
 
@@ -2784,20 +2813,22 @@ def chat_access_section(pr: dict) -> str:
         f"- Another repo's code: run `{fetch} <owner>/<name> [branch|tag|full 40-character sha|pull/<n>/head]`. "
         "PRism fetches it into its own clone cache and prints the path, the commit and how to read it with "
         "`git --git-dir=<path> log|show|ls-tree`. Prefer `ls-tree` + `show <commit>:<file>`: files download on "
-        "demand. Abbreviated SHAs can't be fetched. Never clone or fetch anywhere else.",
+        "demand. Abbreviated SHAs can't be fetched. If a fetched clone's folder is gone (unused clones are "
+        "deleted), run the fetch command again. Never clone or fetch anywhere else.",
         "",
         "How to read (everything else is denied, so don't try):",
-        "- Files in these folders: the Read tool. List folders with `ls` (`ls -R`), count with `wc`, `cd` into them.",
+        "- Files in these folders: the Read tool. List folders with `ls` (`ls -R`) and `cd` into them.",
         f"- Search file contents: `{search_files_command()} [-i] <regex> [path ...]` (Python regex; default path "
         "is the current directory). It searches only these folders, skips secrets, `.git`, binary and big files, "
         f"and stops at {SEARCH_MAX_MATCHES} matches. Not cat, grep, head or tail: they're denied.",
         "- Git: `git " + "|".join(GIT_READ_SUBCOMMANDS) + "`, in the current directory or as "
         "`git --git-dir=<path> <subcommand>` for a bare clone (other repos: `show <commit>:<file>`, `log`, "
-        "`ls-tree`). No `git -C`, `-c`, `--output`, `--contents`, `--no-index` or `git grep`.",
+        "`ls-tree`). No `git -C`, `-c`, `cat-file`, `--output`, `--contents`, `--no-index` or `git grep`, and no "
+        "git command naming a secret file.",
         "- GitHub: " + ", ".join(f"`{c}`" for c in GH_READ_COMMANDS) + ", and the fetch command above.",
         "",
         "Rules for these:",
-        "- Never read secrets: `.env` files (`.env.example` is fine), private keys (`*.pem`, `*.key`, `id_rsa*`, "
+        "- Never read secrets: `.env*` files (even `.env.example`), private keys (`*.pem`, `*.key`, `id_rsa*`, "
         "`id_ed25519*`), `credentials*.json`, `.netrc`, `.npmrc`, `.pgpass`, `*.tfstate`, `.git-credentials`, "
         "`~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker`. Not with any command. If asked, say they're off limits.",
         "- If the reviewer asks for a folder outside these places, don't search for it. Say in one line what's "
@@ -2845,7 +2876,7 @@ def explain_git_failure(detail: str, repo: str, ref: str | None) -> str:
 
 def chat_fetch_timeout() -> int:
     """The whole fetch-repo budget: a third of a chat reply, and under the Bash tool's own 2-minute limit."""
-    return max(10, min(CHAT_FETCH_BUDGET_SEC, int(CONFIG.get("chat_timeout_sec", 600)) // 3))
+    return max(1, min(CHAT_FETCH_BUDGET_SEC, int(CONFIG.get("chat_timeout_sec", 600)) // 3))
 
 
 def run_until(cmd: list[str], cwd: Path | None, deadline: float) -> str:
@@ -2900,7 +2931,7 @@ def fetched_ref(ref: str) -> str:
 
 def fetch_repo_for_chat(repo: str, ref: str | None = None) -> tuple[Path, str | None]:
     """Blobless bare clone (or update) of `repo` in CHAT_REPOS_DIR; returns its path and `ref`'s commit."""
-    if not REPO_NAME_RE.match(repo or "") or ".." in repo:
+    if not GITHUB_REPO_RE.match(repo or "") or ".." in repo:
         raise ValueError(f"not a GitHub repo name (owner/name): {repo!r}")
     if ref is not None and (not REF_RE.match(ref) or ".." in ref):
         raise ValueError(f"not a branch, tag, commit or pull/<n>/head: {ref!r}")
@@ -2948,7 +2979,6 @@ def prune_chat_repos(max_age_sec: float = CHAT_REPO_MAX_AGE_SEC) -> list[str]:
                 if not chat_repo_unused(dest, max_age_sec):  # a fetch used it while we waited for the lock
                     continue
                 shutil.rmtree(dest, ignore_errors=True)
-                (CHAT_REPOS_DIR / f".{dest.name}.lock").unlink(missing_ok=True)
         except subprocess.TimeoutExpired:
             continue
         removed.append(dest.name)
@@ -3009,6 +3039,10 @@ def is_secret_path(parts: tuple[str, ...]) -> bool:
     return False
 
 
+def is_secret_path_anywhere(parts: tuple[str, ...]) -> bool:
+    return any(is_secret_path(parts[:end]) for end in range(1, len(parts) + 1))
+
+
 def skip_search_dir(name: str) -> bool:
     return name == ".git" or name.endswith(".git")  # bare clones: read those with git
 
@@ -3027,7 +3061,9 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
             errors.append(f"{raw}: outside the folders this chat can read")
         elif not path.exists():
             errors.append(f"{raw}: no such file or folder")
-        elif path != root and is_secret_path(path.relative_to(root).parts):
+        elif path != root and any(skip_search_dir(part) for part in path.relative_to(root).parts):
+            errors.append(f"{raw}: inside a git folder; read clones with git instead")
+        elif path != root and is_secret_path_anywhere(path.relative_to(root).parts):
             errors.append(f"{raw}: secret files are off limits")
         else:
             targets.append((path, root))
