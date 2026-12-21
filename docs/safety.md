@@ -19,7 +19,7 @@
     - a normal repo (a `.git` folder or pointer file) at or inside a knowledge base or `chat.read_dirs` folder;
     The PR checkout's `.git` must point into PRism's clone of that repo. A normal repo's `.git` pointer file must stay inside the chat's folders.
     Anything else is refused, including a bare-looking folder anywhere else, a repo nested inside a PR checkout or clone, and other PRs' checkouts.
-  - Every argument before `--` must be a revision or `<rev>:<path>` that exists in the repo. A plain word that isn't one is refused, so a file name can't slip in as a working-tree path.
+  - Every argument before `--` must be a revision or `<rev>:<path>` that exists in the repo. Outside `ls-tree`, `<path>` must be a file, not a folder: inside a folder's tree the secret rules, such as `.kube/config`, would no longer match. A plain word that isn't one is refused, so a file name can't slip in as a working-tree path.
   - It accepts only listed subcommands. Each has its own allow-list of options, so `--output`, `--ext-diff`, `--no-index`, `--contents`, `blame -S`, `--pathspec-from-file`, `-O`, `log -L` and signature placeholders are refused. `branch` and `tag` only list.
   - User paths must be plain paths after `--`. They're passed as literal pathspecs, and globs, `:` magic, absolute paths, `..`, `.git` and secret paths are refused.
   - Every command that can print file contents gets exclude pathspecs built from the secret patterns, so git itself leaves secret files out of `log -p`, `show <commit>`, `diff` and `status`, history included. `blame` and `<rev>:<path>` refuse a secret path, and a bare object id that is a file (blob) is refused.

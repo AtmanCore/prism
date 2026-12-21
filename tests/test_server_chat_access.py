@@ -1067,6 +1067,47 @@ class TestGitReadRevSyntax:
         assert code == 0 and out.startswith(b"a\n")
 
 
+class TestGitReadFolderRevPaths:
+    """Inside `<rev>:<folder>` paths are relative to the folder, so `.kube/config` would show up as `config`."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        for folder in (".kube", ".docker", "cfg"):
+            (work / folder).mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        for number in range(2):
+            for name, text in ((".kube/config", "SECRET kube"), (".docker/config.json", "SECRET docker"),
+                               ("cfg/app.yaml", "a"), ("app.py", "a")):
+                (work / name).write_text(f"{text} {number}\n")
+            subprocess.check_call(git + ["add", "-Af"])
+            subprocess.check_call(git + ["commit", "-qm", f"c{number}"])
+        return work, [kb]
+
+    @pytest.mark.parametrize("args", [
+        ["diff", "HEAD~1:.kube", "HEAD:.kube"], ["diff", "HEAD~1:.docker", "HEAD:.docker"],
+        ["diff", "HEAD~1:cfg", "HEAD:cfg"], ["show", "HEAD:.kube"], ["show", "HEAD:cfg"],
+        ["diff", "HEAD:.kube", "HEAD:app.py"], ["log", "-p", "HEAD:.kube"],
+    ])
+    def test_folder_rev_paths_are_refused(self, srv, repo, args):
+        work, roots = repo
+        with pytest.raises(srv.GitReadRefused):
+            srv.git_read(args, work, roots)
+
+    @pytest.mark.parametrize("args,expected", [
+        (["diff", "HEAD~1", "HEAD", "--", "cfg"], b"+a 1"), (["diff", "HEAD~1", "HEAD"], b"app.py"),
+        (["ls-tree", "HEAD:cfg"], b"app.yaml"), (["diff", "HEAD~1:", "HEAD:"], b"app.py"),
+        (["diff", "HEAD~1:cfg/app.yaml", "HEAD:cfg/app.yaml"], b"+a 1"),
+    ])
+    def test_folders_read_through_pathspecs_without_secrets(self, srv, repo, args, expected):
+        work, roots = repo
+        out, _, code, err = srv.git_read(args, work, roots)
+        assert code == 0, err
+        assert expected in out and b"SECRET" not in out
+
+
 class TestGitReadRefFormats:
     """A tag can point at a blob, so ref-format atoms that print object content must be refused."""
 

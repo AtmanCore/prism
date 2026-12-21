@@ -3419,9 +3419,12 @@ def object_type(base: list[str], rev: str, env: dict, deadline: float) -> str | 
     return out.decode().strip() if code == 0 else None
 
 
-def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict, deadline: float) -> str:
+def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict, deadline: float,
+                          allow_folder: bool = False) -> str:
     """Every positional before `--` must name an object in the repo. Otherwise git would take it as a
-    working-tree path (`diff HEAD:a.txt server.pem`) that skipped the path checks. Returns the object type."""
+    working-tree path (`diff HEAD:a.txt server.pem`) that skipped the path checks. Returns the object type.
+    `<rev>:<folder>` is refused except for ls-tree (names only): inside that tree, paths are relative to the
+    folder, so secret rules such as `.kube/config` no longer match `config`. Use `<rev> -- <folder>` instead."""
     _, names_path = check_rev(rev, allow_path)
     if names_path:
         kind = object_type(base, rev, env, deadline)
@@ -3429,6 +3432,8 @@ def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict
             raise GitReadRefused(f"{rev}: no such file at that revision")
         if kind == "blob":
             verify_blob_path(rev, base, env, deadline)
+        elif not allow_folder and not rev.endswith(":"):  # `<rev>:` is the whole tree, where full paths still apply
+            raise GitReadRefused(f"{rev}: a folder as <rev>:<path> is refused here; use <rev> -- <folder>")
         return kind
     kinds = []
     for side in re.split(r"\.\.\.?", re.sub(r"\^[@!]$|\^-\d*$", "", rev)):
@@ -3460,7 +3465,8 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
     blob_diff = False
     if spec.args != "patterns":
         for rev in positional:
-            kind = check_object_argument(rev, spec.args == "revs-or-paths", base, env, deadline)
+            kind = check_object_argument(rev, spec.args == "revs-or-paths", base, env, deadline,
+                                         allow_folder=subcommand == "ls-tree")
             blob_diff = blob_diff or (kind == "blob" and subcommand == "diff")
     if spec.args == "blame" and len(paths) != 1:
         raise GitReadRefused("blame needs exactly one file: git-read blame [options] [rev] -- <file>")
