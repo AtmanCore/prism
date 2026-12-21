@@ -2618,12 +2618,13 @@ SECRET_FILE_PATTERNS = (
     "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
     "id_ed25519*", "*credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
     ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
-    ".kube/config", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
+    ".kube/**", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
     "secrets.yml", "secrets.yaml", ".vault-token", ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
     ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
     ".config/gcloud/**", ".config/doctl/**", "_netrc", ".yarnrc", ".terraform/**", ".claude/settings.local.json",
     ".my.cnf", ".cargo/credentials*", "*.tfrc.json", ".terraformrc",
     "*.keytab", ".flaskenv", "secrets.toml", "local.settings.json", "wp-config.php", ".dockerconfigjson",
+    "ssh_host_*", "*_key", "*.keyring", "*.tfvars.json", ".config/git/**", ".password-store/**",
 )
 # One statement of what the chat sees of secret files; the prompt, docs/usage.md and docs/safety.md repeat it.
 SECRET_OUTPUT_STATEMENT = (
@@ -2649,8 +2650,11 @@ SHELL_FILE_READERS = (
     "cmp", "comm", "find", "more", "less", "bat", "jq", "yq", "zcat", "gzcat", "bzcat", "xzcat", "zgrep",
     "wc",  # --files0-from=<file> prints the file's contents in its error
 )
+# The agent's environment holds your tokens. Real `claude -p` runs refused `echo $VAR`, `printenv` and `env`
+# already; these rules keep it that way whatever Claude Code auto-approves.
+SHELL_ENV_READERS = ("echo", "printf", "printenv", "env", "set", "export", "declare", "typeset", "compgen", "alias")
 CHAT_EXTRA_DENY = (
-    [f"Bash({command}:*)" for command in SHELL_FILE_READERS + SHELL_LISTERS]
+    [f"Bash({command}:*)" for command in SHELL_FILE_READERS + SHELL_LISTERS + SHELL_ENV_READERS]
     + [f"Read(//**/{pattern})" for pattern in SECRET_FILE_PATTERNS]
     + ["Bash(gh pr checkout:*)", "Grep", "Glob"]  # search-files replaces them; they'd walk past secret rules
     # Raw git can't be made safe by matching its text (pathspec globs, --work-tree, -c ...), and Claude Code
@@ -2667,6 +2671,8 @@ _WARNED_READ_DIRS: set[str] = set()
 
 def chat_allowed_tools() -> list[str]:
     """The only commands the chat may run: gh reads, and PRism's fetch-repo, search-files, list-dir, git-read."""
+    # A prefix rule doesn't let `<allowed> > file`, `>> file` or `$(...)` through: real `claude -p` runs showed
+    # Claude Code refusing output redirects and command substitution on allowed commands.
     helpers = (fetch_repo_command(), search_files_command(), list_dir_command(), git_read_command())
     return [f"Bash({command}:*)" for command in GH_READ_COMMANDS + helpers]
 
@@ -2674,15 +2680,22 @@ def chat_allowed_tools() -> list[str]:
 _WARNED_CHAT_SETTINGS: set[str] = set()
 
 
+def claude_user_settings_path() -> Path:
+    """The settings.json Claude Code reads as `user` settings."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(config_dir).expanduser() if config_dir else Path.home() / ".claude") / "settings.json"
+
+
 def chat_setting_sources() -> str:
-    """`user`, unless your ~/.claude/settings.json would widen the chat; then "" (no settings files).
+    """`user`, unless your Claude settings.json ($CLAUDE_CONFIG_DIR, else ~/.claude) would widen the chat;
+    then "" (no settings files).
 
     Allow rules merge with PRism's list, so a user rule such as `Bash`, `Bash(python:*)` or `Read` would let
     the chat, which reads third-party text, run commands or open files outside its folders.
     `additionalDirectories` would widen its folders the same way. MCP rules don't matter: the chat has no MCP tools.
     """
     try:
-        settings = json.loads((Path.home() / ".claude" / "settings.json").read_text())
+        settings = json.loads(claude_user_settings_path().read_text())
         permissions = settings.get("permissions") or {}
         allow = permissions.get("allow") or []
         extra_dirs = permissions.get("additionalDirectories") or []
@@ -2734,19 +2747,45 @@ def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
     return present, unreadable
 
 
-SYSTEM_DIRS = ("/", "/etc", "/var", "/root", "/usr", "/private/etc", "/private/var", "/proc", "/sys", "/dev")
-SYSTEM_TREES = ("/proc", "/sys", "/dev")  # nothing under these is a folder of documents
+SYSTEM_TREES = tuple(Path(d) for d in (
+    "/etc", "/var", "/root", "/private/etc", "/private/var", "/usr", "/bin", "/sbin", "/boot", "/lib",
+    "/opt/homebrew/etc", "/proc", "/sys", "/dev",
+))
+# macOS per-user temp folders, under /var: pytest's tmp_path lives there.
+SYSTEM_TREE_EXCEPTIONS = (Path("/var/folders"), Path("/private/var/folders"))
+USERS_FOLDERS = (Path("/home"), Path("/Users"))
+
+
+def system_folder_problem(path: Path) -> str | None:
+    if any(path.is_relative_to(allowed) for allowed in SYSTEM_TREE_EXCEPTIONS):
+        return None
+    if path == Path("/") or any(path.is_relative_to(tree) for tree in SYSTEM_TREES):
+        return "a system folder"
+    if any(tree.is_relative_to(path) for tree in SYSTEM_TREES):
+        return "too broad: it contains a system folder"
+    return None
+
+
+def other_user_problem(path: Path, home: Path) -> str | None:
+    if home.parent in USERS_FOLDERS and path.is_relative_to(home.parent) and not path.is_relative_to(home) \
+            and not home.is_relative_to(path):
+        return "another user's home folder"
+    return None
 
 
 def read_dir_problem(path: Path) -> str | None:
     path = path.resolve()
-    if any(path == Path(d) for d in SYSTEM_DIRS) or any(path.is_relative_to(d) for d in SYSTEM_TREES):
-        return "a system folder"
+    problem = system_folder_problem(path)
+    if problem:
+        return problem
     if not path.is_dir():
         return "not mounted in the container" if IN_DOCKER else "doesn't exist or isn't a folder"
     home = Path.home().resolve()
     if home.is_relative_to(path):
         return "too broad: it contains the home folder"
+    problem = other_user_problem(path, home)
+    if problem:
+        return problem
     if contains_prism_folder(path):
         return "it is or contains PRism's own folder (config, .env, chats)"
     if path.is_relative_to(home) and path.relative_to(home).parts[0].startswith("."):
@@ -3102,7 +3141,7 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
         given = Path(os.path.abspath(os.path.expanduser(raw)))  # as named, before symlinks
         path = given.resolve()
         root = search_root_for(path, roots)
-        if is_secret_path_anywhere(given.parts[1:]):  # a link named .env counts, whatever it points at
+        if given_name_is_secret(given, roots):  # a link named .env counts, whatever it points at
             errors.append(f"{raw}: secret files are off limits")
         elif root is None:
             errors.append(f"{raw}: outside the folders this chat can read")
@@ -3117,6 +3156,13 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
         else:
             targets.append((path, root))
     return targets, errors
+
+
+def given_name_is_secret(given: Path, roots: list[Path]) -> bool:
+    """Whether the path as named is secret, judged inside its root (folders above a root, such as
+    ~/work_history, don't count). A link from outside the roots is judged by its own name."""
+    root = search_root_for(given, roots)
+    return is_secret_path_anywhere(given.relative_to(root).parts) if root else is_secret_path((given.name,))
 
 
 def is_regular_file(path: Path) -> bool:
@@ -3325,8 +3371,9 @@ GIT_READ_SPECS = {
                         args="revs-or-paths", pathspec=True, content=True),
     "ls-tree": GitReadSpec({"-r", "-t", "-d", "-l", "--long", "--name-only", "--name-status", "--full-tree",
                             "--full-name", "--abbrev"}, {"--abbrev"}, args="revs-or-paths"),
-    "blame": GitReadSpec({"-w", "-M", "-C", "-e", "-s", "-l", "-t", "-f", "-n", "--porcelain", "--line-porcelain",
-                          "--show-email", "--show-name", "--show-number", "--root"}, {"-L", "--date"}, args="blame"),
+    # No -C (copies from other, possibly secret, files), -f/--show-name or porcelain (they print file names).
+    "blame": GitReadSpec({"-w", "-M", "-e", "-s", "-l", "-t", "-n", "--show-email", "--show-number", "--root"},
+                         {"-L", "--date"}, args="blame"),
     "rev-parse": GitReadSpec({"--abbrev-ref", "--short", "--verify", "-q", "--quiet", "--symbolic-full-name",
                               "--show-toplevel", "--is-bare-repository", "--is-inside-work-tree"}, {"--short"}),
     "merge-base": GitReadSpec({"--all", "--is-ancestor", "--fork-point", "--octopus"}),

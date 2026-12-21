@@ -271,7 +271,7 @@ class TestRunChatClaudeArgs:
         assert _verdict(srv, f"{srv.fetch_repo_command()} o/r main") == "allow"
         assert _verdict(srv, f"{srv.list_dir_command()} -R -a /kb") == "allow"
 
-    @pytest.mark.parametrize("pattern", [".env*", ".docker/config.json", ".kube/config", ".gnupg/**",
+    @pytest.mark.parametrize("pattern", [".env*", ".docker/config.json", ".kube/**", ".gnupg/**",
                                          ".config/gcloud/**", ".pgpass", "*.tfstate", "*.tfstate.backup", "*.tfvars",
                                          "*.jks", "*.keystore", ".htpasswd", "*.kdbx", ".git/config",
                                          "*.git/config", "*.p8", "*.p12", "*.pfx", "*.gpg", "*.asc", "*.ovpn",
@@ -1006,10 +1006,16 @@ class TestGitReadMisc:
         srv.git_read(["--repo", str(bare), "log", "--oneline"], work, [srv.WORKSPACE.resolve()])
         assert marker.exists()
 
-    @pytest.mark.parametrize("doc", ["usage.md", "safety.md"])
-    def test_docs_list_the_same_repo_targets(self, srv, doc):
-        text = (PROJECT / "docs" / doc).read_text()
+    def test_docs_list_the_same_repo_targets(self, srv):
+        text = (PROJECT / "docs" / "safety.md").read_text()
         assert all(target in text for target in srv.GIT_READ_REPO_TARGETS)
+
+    def test_usage_links_safety_and_both_state_the_secret_rule(self, srv):
+        usage = (PROJECT / "docs" / "usage.md").read_text()
+        safety = (PROJECT / "docs" / "safety.md").read_text()
+        assert "safety.md#the-agent-chat" in usage and 'id="the-agent-chat"' in safety
+        for doc in ("usage.md", "safety.md"):
+            assert srv.SECRET_OUTPUT_STATEMENT in (PROJECT / "docs" / doc).read_text()
 
     def test_prompt_lists_the_repo_targets(self, srv):
         text = srv.chat_access_section(PR)
@@ -1420,7 +1426,7 @@ class TestGitReadLsTreeFilter:
 
     def test_long_and_plain_entries_keep_their_columns(self, srv, repo):
         long = self._names(srv, repo, "ls-tree", "-l", "HEAD")
-        assert [line.split("\t")[1] for line in long] == [".kube", "app.py", "deploy", "sub"]
+        assert [line.split("\t")[1] for line in long] == ["app.py", "deploy", "sub"]
         assert all(len(line.split("\t")[0].split()) == 4 for line in long)
         plain = self._names(srv, repo, "ls-tree", "-r", "HEAD")
         assert [line.split("\t")[1] for line in plain] == ["app.py", "sub/ok.py"]
@@ -1428,7 +1434,7 @@ class TestGitReadLsTreeFilter:
     def test_folder_tree_paths_are_judged_with_the_folder(self, srv, repo):
         assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:sub") == ["ok.py"]
         assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:deploy") == []
-        assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:") == [".kube", "app.py", "deploy", "sub"]
+        assert self._names(srv, repo, "ls-tree", "--name-only", "HEAD:") == ["app.py", "deploy", "sub"]
 
     def test_odd_names_come_out_unquoted(self, srv, repo):
         work, _ = repo
@@ -1472,3 +1478,124 @@ class TestSystemFoldersAndNewSecretNames:
                                        ("wp-config-sample.md",), ("dockerconfig.md",)])
     def test_lookalikes_are_not_secret(self, srv, parts):
         assert not srv.is_secret_path(parts)
+
+
+class TestThirteenthReviewChecks:
+    @pytest.mark.parametrize("command", ["echo", "printf", "printenv", "env", "set", "export", "declare",
+                                         "typeset", "compgen", "alias"])
+    def test_env_readers_are_denied_for_the_chat_only(self, srv, command):
+        assert f"Bash({command}:*)" in srv.CHAT_EXTRA_DENY
+        assert f"Bash({command}:*)" not in srv.denied_tools()
+
+    @pytest.mark.parametrize("command", ["echo $GH_TOKEN", "printenv GH_TOKEN", "env", "export -p", "set"])
+    def test_env_reads_are_not_allowed(self, srv, command):
+        assert _verdict(srv, command) != "allow"
+
+    @pytest.mark.parametrize("parent", ["work_history", ".envs", "id_rsa_backups"])
+    def test_a_root_under_a_secret_looking_folder_works(self, srv, tmp_path, parent):
+        kb = tmp_path / parent / "kb"
+        (kb / "docs").mkdir(parents=True)
+        (kb / "docs" / "a.md").write_text("TOKEN here\n")
+        roots = [kb.resolve()]
+        targets, errors = srv.search_targets([str(kb), str(kb / "docs")], roots)
+        assert errors == [] and len(targets) == 2
+        lines, note = srv.list_dirs([str(kb)], roots, True, False, time.monotonic() + 30)
+        assert lines == ["docs/", "docs/a.md"] and note == ""
+
+    def test_secret_names_inside_the_root_are_still_refused(self, srv, tmp_path):
+        kb = tmp_path / "work_history" / "kb"
+        kb.mkdir(parents=True)
+        (kb / "real.md").write_text("x")
+        (kb / ".env").symlink_to(kb / "real.md")
+        (kb / ".ssh").mkdir()
+        roots = [kb.resolve()]
+        for target in (kb / ".env", kb / ".ssh"):
+            assert srv.search_targets([str(target)], roots)[1] == [f"{target}: secret files are off limits"]
+
+    def test_links_from_outside_are_judged_by_their_own_name(self, srv, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        (kb / "real.md").write_text("x")
+        outside = tmp_path / "outside" / ".envs"
+        outside.mkdir(parents=True)
+        (outside / ".env").symlink_to(kb / "real.md")
+        (outside / "notes").symlink_to(kb / "real.md")
+        roots = [kb.resolve()]
+        assert "secret files are off limits" in srv.search_targets([str(outside / ".env")], roots)[1][0]
+        targets, errors = srv.search_targets([str(outside / "notes")], roots)
+        assert errors == [] and targets == [((kb / "real.md").resolve(), kb.resolve())]
+
+    @pytest.mark.parametrize("folder", ["/etc/ssh", "/var/log", "/private/etc", "/private/var/db", "/usr/local",
+                                        "/bin", "/sbin", "/boot", "/lib", "/opt/homebrew/etc", "/root"])
+    def test_system_trees_are_refused(self, srv, folder):
+        assert srv.system_folder_problem(Path(folder)) == "a system folder"
+
+    @pytest.mark.parametrize("folder", ["/private", "/opt", "/opt/homebrew"])
+    def test_folders_containing_system_trees_are_refused(self, srv, folder):
+        assert srv.system_folder_problem(Path(folder)) == "too broad: it contains a system folder"
+
+    @pytest.mark.parametrize("folder", ["/var/folders/xy/T/kb", "/private/var/folders/xy/T/kb", "/opt/kb", "/srv/kb",
+                                        "/tmp/kb", "/Users/me/work"])
+    def test_ordinary_folders_pass_the_system_check(self, srv, folder):
+        assert srv.system_folder_problem(Path(folder)) is None
+
+    @pytest.mark.parametrize("home,path,problem", [
+        ("/Users/me", "/Users/bob/work", True), ("/Users/me", "/Users/Shared/kb", True),
+        ("/home/me", "/home/bob", True), ("/Users/me", "/Users/me/work", False), ("/Users/me", "/Users", False),
+        ("/Users/me", "/opt/kb", False), ("/tmp/t/home", "/tmp/t/kb", False),
+    ])
+    def test_other_users_homes_are_refused(self, srv, home, path, problem):
+        assert (srv.other_user_problem(Path(path), Path(home)) is not None) is problem
+
+    def test_read_dir_problem_refuses_another_users_home(self, srv, monkeypatch, tmp_path):
+        other = tmp_path / "bob"
+        other.mkdir()
+        monkeypatch.setattr(srv, "USERS_FOLDERS", (tmp_path.resolve(),))
+        assert srv.read_dir_problem(other) == "another user's home folder"
+
+    @pytest.mark.parametrize("parts", [("etc", "ssh_host_ed25519_key"), ("ssh_host_rsa_key.pub",), ("deploy_key",),
+                                       ("login.keyring",), ("prod.tfvars.json",), (".config", "git", "credentials"),
+                                       (".kube", "cache", "x.json"), (".password-store", "a.gpg")])
+    def test_more_secret_names(self, srv, parts):
+        assert srv.is_secret_path(parts)
+
+    @pytest.mark.parametrize("parts", [("api_key.py",), ("primary_key.sql",), ("sort_key.go",), ("keyring.md",),
+                                       ("vars.json",), (".config", "nvim", "init.lua"), ("kube.md",)])
+    def test_ordinary_names_are_not_secret(self, srv, parts):
+        assert not srv.is_secret_path(parts)
+
+    def test_claude_config_dir_settings_are_used(self, srv, tmp_path, monkeypatch):
+        config_dir = tmp_path / "claude-config"
+        config_dir.mkdir()
+        (config_dir / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash"]}}))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+        assert srv.claude_user_settings_path() == config_dir / "settings.json"
+        assert srv.chat_setting_sources() == ""
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+        assert srv.claude_user_settings_path() == Path.home() / ".claude" / "settings.json"
+        assert srv.chat_setting_sources() == "user"
+
+
+class TestBlameOptions:
+    @pytest.fixture
+    def repo(self, srv, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        work.mkdir(parents=True)
+        (work / "app.py").write_text("a\n")
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        subprocess.check_call(git + ["add", "-A"])
+        subprocess.check_call(git + ["commit", "-qm", "one"])
+        return work, [kb]
+
+    @pytest.mark.parametrize("option", ["-C", "-f", "--show-name", "--porcelain", "--line-porcelain", "-p"])
+    def test_name_printing_and_copy_options_are_refused(self, srv, repo, option):
+        work, roots = repo
+        with pytest.raises(srv.GitReadRefused, match="option not allowed"):
+            srv.git_read(["blame", option, "HEAD", "--", "app.py"], work, roots)
+
+    def test_plain_blame_still_works(self, srv, repo):
+        work, roots = repo
+        out, _, code, _ = srv.git_read(["blame", "-w", "-L", "1,1", "HEAD", "--", "app.py"], work, roots)
+        assert code == 0 and b"a" in out
