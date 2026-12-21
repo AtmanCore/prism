@@ -9,6 +9,8 @@ A KB is **just a folder of markdown** on your machine: service overviews, APIs, 
 
 PRism never resolves secrets from a KB, and never runs anything from it unless you set a `refresh_command`. If you do, PRism **runs that command** in the KB folder before reviews and on **Refresh now**, so only set it for KBs you trust. A **Refresh now** on a KB built by the skill writes inside that KB (its `kb/`, `registry.yaml`, `README.md` and `.cache/repos/`). See [Keeping it fresh](#9-keeping-it-fresh).
 
+**Ask the agent** can read your knowledge bases too, read-only: every configured KB, with the one attached to the PR named in its prompt (see [Asking the review agent](usage.md#asking-the-review-agent-about-findings)). The chat skips a KB that is your home folder, contains it, sits in a hidden folder of it, or contains PRism's own folder. It also never reads secret files inside a KB.
+
 A minimal KB can be one folder with a `README.md`, attached to `my-org/*`.
 
 This page covers:

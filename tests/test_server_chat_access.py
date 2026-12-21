@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1012,3 +1013,69 @@ class TestGitReadMisc:
 
     def test_docs_say_secrets_are_matched_by_name(self, srv):
         assert "a list of file names and folder names" in (PROJECT / "docs" / "safety.md").read_text()
+
+
+class TestGitReadRevSyntax:
+    """`<rev>:<path>` must split where git splits it, and a file git resolves is checked again by name."""
+
+    @pytest.fixture
+    def repo(self, tmp_path):
+        kb = (tmp_path / "kb").resolve()
+        work = kb / "repo"
+        (work / "sub").mkdir(parents=True)
+        for name, text in ((".netrc", "SECRET netrc\n"), ("id_rsa", "SECRET key\n"), ("secrets.json", "SECRET {}\n"),
+                           ("sub/x", "x\n"), ("app.py", "a\n")):
+            (work / name).write_text(text)
+        subprocess.check_call(["git", "init", "-q", "-b", "main", str(work)])
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        for number in range(3):
+            with open(work / "app.py", "a") as handle:
+                handle.write(f"{number}\n")
+            subprocess.check_call(git + ["add", "-A"])
+            subprocess.check_call(git + ["commit", "-qm", f"c{number}: change"])  # ":" so ^{/:} matches
+        return work, [kb]
+
+    BAD = ["HEAD^{/:}:.netrc", "HEAD^{/x}:.netrc", "HEAD@{0}:.netrc", "HEAD@{now}:.netrc", "HEAD:sub/../.netrc",
+           ":0:.netrc", ":.netrc", "HEAD~0:./.netrc", "HEAD^{/:}:id_rsa", "HEAD^{/c1}:secrets.json",
+           "HEAD@{1}:id_rsa", "HEAD:secrets.json", "HEAD:./app.py", "HEAD:sub//x", "HEAD@{yesterday}"]
+
+    @pytest.mark.parametrize("rev", BAD)
+    @pytest.mark.parametrize("command", ["show", "diff"])
+    def test_brace_colon_index_and_dot_forms_are_refused(self, srv, repo, rev, command):
+        work, roots = repo
+        args = ["show", rev] if command == "show" else ["diff", rev, "HEAD:app.py"]
+        with pytest.raises(srv.GitReadRefused):
+            srv.git_read(args, work, roots)
+
+    @pytest.mark.parametrize("args,expected", [
+        (["show", "HEAD^{tree}"], b"app.py"), (["show", "HEAD@{1}"], b"c1"), (["show", "main~2:app.py"], b"a\n0\n"),
+        (["show", "HEAD^{commit}"], b"c2"), (["show", "HEAD@{1}:app.py"], b"a\n0\n1\n"), (["show", "HEAD:sub/x"], b"x"),
+        (["diff", "main~2:app.py", "HEAD:app.py"], b"+2"), (["log", "--oneline", "HEAD~2..HEAD"], b"c2"),
+    ])
+    def test_plain_revisions_still_work(self, srv, repo, args, expected):
+        work, roots = repo
+        out, _, code, err = srv.git_read(args, work, roots)
+        assert code == 0, err
+        assert expected in out and b"SECRET" not in out
+
+    def test_git_is_asked_which_file_even_if_the_split_were_wrong(self, srv, repo, monkeypatch):
+        work, roots = repo
+        monkeypatch.setattr(srv, "REV_RE", re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@{}^~!-]*$"))  # the old rule
+        with pytest.raises(srv.GitReadRefused, match="couldn't confirm which file"):
+            srv.git_read(["show", "HEAD^{/:}:.netrc"], work, roots)
+        out, _, code, _ = srv.git_read(["show", "HEAD:app.py"], work, roots)
+        assert code == 0 and out.startswith(b"a\n")
+
+
+class TestSearchSkipsSpecialFiles:
+    def test_fifos_are_skipped_and_refused(self, srv, tmp_path):
+        root = (tmp_path / "kb").resolve()
+        root.mkdir()
+        (root / "notes.md").write_text("TOKEN here\n")
+        os.mkfifo(root / "pipe.md")
+        started = time.monotonic()
+        matches, note = srv.search_files(re.compile("TOKEN"), [str(root)], [root], time.monotonic() + 10)
+        assert matches == [f"{root}/notes.md:1: TOKEN here"] and note == ""
+        matches, note = srv.search_files(re.compile("TOKEN"), [str(root / "pipe.md")], [root], time.monotonic() + 10)
+        assert matches == [] and "not a regular file" in note
+        assert time.monotonic() - started < 5

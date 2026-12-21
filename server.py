@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3050,6 +3051,8 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
             errors.append(f"{raw}: outside the folders this chat can read")
         elif not path.exists():
             errors.append(f"{raw}: no such file or folder")
+        elif not path.is_dir() and not is_regular_file(path):
+            errors.append(f"{raw}: not a regular file")
         elif path != root and any(skip_search_dir(part) for part in path.relative_to(root).parts):
             errors.append(f"{raw}: inside a git folder; read clones with git instead")
         elif path != root and is_secret_path_anywhere(path.relative_to(root).parts):
@@ -3059,10 +3062,19 @@ def search_targets(paths: list[str], roots: list[Path]) -> tuple[list[tuple[Path
     return targets, errors
 
 
+def is_regular_file(path: Path) -> bool:
+    """Not a FIFO, device or socket: reading those can block or never end."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
 def search_candidates(target: Path, root: Path, roots: list[Path]):
     """Files under `target` worth searching: inside the roots after symlinks, not secret, not .git."""
-    if target.is_file():
-        yield target
+    if not target.is_dir():
+        if is_regular_file(target):
+            yield target
         return
     for folder, dirs, files in os.walk(target):
         here = Path(folder)
@@ -3073,14 +3085,14 @@ def search_candidates(target: Path, root: Path, roots: list[Path]):
             real = path.resolve()
             real_root = search_root_for(real, roots)
             if real_root is None or is_secret_path(path.relative_to(root).parts) \
-                    or is_secret_path(real.relative_to(real_root).parts):
+                    or is_secret_path(real.relative_to(real_root).parts) or not is_regular_file(real):
                 continue
             yield path
 
 
 def search_file(path: Path, pattern: re.Pattern) -> list[str]:
     try:
-        if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
+        if not is_regular_file(path) or path.stat().st_size > SEARCH_MAX_FILE_BYTES:
             return []
         data = path.read_bytes()
     except OSError:
@@ -3200,7 +3212,10 @@ GIT_READ_SPECS = {
     "describe": GitReadSpec({"--tags", "--all", "--long", "--always", "--first-parent", "--contains"},
                             {"--abbrev", "--match"}),
 }
-REV_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@{}^~!-]*$")
+# One side of a revision: a ref name or object id, then only plain suffixes. No `:`, no `^{/text}`, no
+# `@{date}`: git skips a `:` inside braces, so a looser rule would split `HEAD^{/:}:.netrc` in the wrong place.
+REV_RE = re.compile(r"^(?=[A-Za-z0-9@])(?:@|[A-Za-z0-9][A-Za-z0-9._/-]*)?"
+                    r"(?:~\d*|\^\d*|\^\{(?:commit|tree)?\}|@\{(?:\d+|u|upstream|-\d+)\})*(?:\^[@!]|\^-\d*)?$")
 REF_PATTERN_RE = re.compile(r"^[A-Za-z0-9*?._/-]+$")
 # Signature placeholders run gpg; %(raw) prints the object itself, which can be a file a ref points to.
 UNSAFE_FORMAT_RE = re.compile(r"%G|%\(signature|%\(raw", re.I)
@@ -3315,14 +3330,32 @@ def check_rev(rev: str, allow_path: bool) -> tuple[str, bool]:
     """A revision argument, and whether it names a path (`<rev>:<path>`)."""
     if allow_path and ":" in rev:
         name, _, path = rev.partition(":")
-        if not REV_RE.match(name):
-            raise GitReadRefused(f"{rev}: not a revision")
+        if not REV_RE.match(name) or ".." in name:
+            raise GitReadRefused(f"{rev}: not a revision (only plain <rev>:<path>)")
         if path:
             check_user_path(path)
+            if str(PurePosixPath(path)) != path:
+                raise GitReadRefused(f"{rev}: write the path plainly, without ./ or //")
         return rev, True
-    if not REV_RE.match(rev):
+    if not all(REV_RE.match(side) for side in re.split(r"\.\.\.?", rev) if side) or rev in ("..", "..."):
         raise GitReadRefused(f"{rev}: not a revision (put paths after --)")
     return rev, False
+
+
+def verify_blob_path(rev: str, base: list[str], env: dict, deadline: float) -> None:
+    """For `<rev>:<path>` naming a file, ask git which file that is and check it again: exactly one tree entry
+    named `<path>`, with the same object id. Whatever git made of the argument, a secret can't get through."""
+    name, _, path = rev.partition(":")
+    oid, _, code, _ = run_capped(base + ["rev-parse", "--verify", "--quiet", rev], env, deadline, 200)
+    listing, _, listed, _ = run_capped(base + ["ls-tree", "-z", "--full-tree", name, "--", path], env, deadline,
+                                       100_000)
+    entries = [entry for entry in listing.decode(errors="replace").split("\0") if entry]
+    if code != 0 or listed != 0 or len(entries) != 1:
+        raise GitReadRefused(f"{rev}: couldn't confirm which file that is")
+    meta, _, entry_path = entries[0].partition("\t")
+    if entry_path != path or meta.split(" ")[-1] != oid.decode().strip():
+        raise GitReadRefused(f"{rev}: couldn't confirm which file that is")
+    check_user_path(entry_path)
 
 
 def parse_git_read_options(spec: GitReadSpec, args: list[str]) -> tuple[list[str], list[str], list[str]]:
@@ -3373,6 +3406,8 @@ def check_object_argument(rev: str, allow_path: bool, base: list[str], env: dict
         kind = object_type(base, rev, env, deadline)
         if kind is None:
             raise GitReadRefused(f"{rev}: no such file at that revision")
+        if kind == "blob":
+            verify_blob_path(rev, base, env, deadline)
         return kind
     kinds = []
     for side in re.split(r"\.\.\.?", re.sub(r"\^[@!]$|\^-\d*$", "", rev)):
