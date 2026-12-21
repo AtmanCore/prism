@@ -133,8 +133,44 @@ class TestChatAddDirs:
     def test_skips_a_kb_that_contains_prism_and_says_why(self, srv, caplog):
         srv.CONFIG["knowledge_bases"] = [_kb(srv.ROOT.parent)]
         assert srv.chat_add_dirs() == [str(srv.WORKSPACE)]
-        assert any("contains PRism's own folder" in r.message for r in caplog.records)
-        assert "it contains PRism's own folder, so the chat can't read it" in srv.chat_access_section(PR)
+        assert any("the chat won't read it (reviews still do)" in r.message for r in caplog.records)
+        assert "so the chat can't read it" in srv.chat_access_section(PR)
+
+    def test_kb_inside_prism_folder_or_hidden_home_folder_is_skipped(self, srv, home):
+        srv.DATA.mkdir(parents=True)
+        hidden = home / ".notes" / "kb"
+        hidden.mkdir(parents=True)
+        srv.CONFIG["knowledge_bases"] = [_kb(srv.DATA), {"id": "k2", "name": "Hidden", "path": str(hidden)}]
+        assert srv.chat_add_dirs() == [str(srv.WORKSPACE)]
+        text = srv.chat_access_section(PR)
+        assert "PRism's own folder (config, .env, chats), so the chat can't read it" in text
+        assert "inside a hidden folder of the home folder" in text
+
+    def test_kb_symlink_is_checked_where_it_points(self, srv, home, tmp_path):
+        link = tmp_path / "kb-link"
+        link.symlink_to(home)
+        srv.CONFIG["knowledge_bases"] = [_kb(link)]
+        assert srv.chat_add_dirs() == [str(srv.WORKSPACE)]
+        assert "contains the home folder, so the chat can't read it" in srv.chat_access_section(PR)
+
+    def test_reviews_still_get_every_kb(self, srv, home, monkeypatch, tmp_path):
+        srv.DATA.mkdir(parents=True)
+        srv.CONFIG["knowledge_bases"] = [_kb(srv.DATA)]
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def fake_popen(cmd, **kwargs):
+            seen["cmd"] = cmd
+            raise Stop
+
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        with pytest.raises(Stop):
+            srv.run_claude({"key": "k"}, tmp_path, "p", run_dir, lambda step: None)
+        assert str(srv.DATA) in seen["cmd"][seen["cmd"].index("--add-dir"):]
 
     def test_never_adds_the_home_folder(self, srv, home):
         srv.CONFIG["chat"]["read_dirs"] = [str(home), "~"]
@@ -233,7 +269,10 @@ class TestRunChatClaudeArgs:
     @pytest.mark.parametrize("pattern", [".env*", ".docker/config.json", ".kube/config", ".gnupg/**",
                                          ".config/gcloud/**", ".pgpass", "*.tfstate", "*.tfstate.backup", "*.tfvars",
                                          "*.jks", "*.keystore", ".htpasswd", "*.kdbx", ".git/config",
-                                         "*.git/config"])
+                                         "*.git/config", "*.p8", "*.p12", "*.pfx", "*.gpg", "*.asc", "*.ovpn",
+                                         "secrets.json", "secrets.yml", "secrets.yaml", ".vault-token",
+                                         ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
+                                         ".m2/settings.xml", ".gem/credentials", ".azure/**", ".config/doctl/**"])
     def test_secret_patterns(self, srv, pattern):
         assert f"Read(//**/{pattern})" in srv.CHAT_EXTRA_DENY
 
@@ -615,7 +654,12 @@ class TestSearchFiles:
         ((".git", "config"), True), (("o__r.git", "config"), True), (("app.keystore",), True), (("x", "k.pem"), True),
         ((".ssh", "notes"), True), (("a", ".config", "gh", "hosts.yml"), True), ((".config", "app.yml"), False),
         (("svc", ".docker", "config.json"), True), (("config.json",), False), (("infra", "prod.tfstate"), True),
-        (("docs", "env.md"), False),
+        (("docs", "env.md"), False), (("AuthKey.p8",), True), (("backup.gpg",), True), (("key.asc",), True),
+        (("vpn", "work.ovpn"), True), (("config", "secrets.yaml"), True), ((".vault-token",), True),
+        ((".yarnrc.yml",), True), ((".bash_history",), True), (("x", ".zsh_history"), True), ((".boto",), True),
+        ((".m2", "settings.xml"), True), (("settings.xml",), False), ((".gem", "credentials"), True),
+        ((".azure", "accessTokens.json"), True), ((".config", "doctl", "config.yaml"), True), ((".s3cfg",), True),
+        ((".dockercfg",), True), (("history.md",), False),
     ])
     def test_secret_path_matching(self, srv, parts, secret):
         assert srv.is_secret_path(parts) is secret
@@ -655,7 +699,7 @@ class TestGitRead:
     """`server.py git-read`, run against real git repos with committed secrets."""
 
     @pytest.fixture
-    def repo(self, tmp_path):
+    def repo(self, srv, tmp_path):
         kb = (tmp_path / "kb").resolve()
         work = kb / "repo"
         files = {".env": "SECRET=one\n", "cfg/.env.local": "SECRET=two\n", "certs/server.pem": "SECRET pem\n",
@@ -671,9 +715,20 @@ class TestGitRead:
         (work / "app.py").write_text("print('hello')\nprint('again')\n")
         subprocess.check_call(git + ["commit", "-qam", "two"])
         (work / ".env").write_text("SECRET=uncommitted\n")
-        subprocess.check_call(["git", "clone", "-q", "--bare", str(work), str(kb / "repo.git")])
+        bare = srv.CHAT_REPOS_DIR / "o__r.git"
+        subprocess.check_call(["git", "clone", "-q", "--bare", str(work), str(bare)])
         blob = _git_output(git + ["rev-parse", "HEAD:.env"]).strip()
-        return {"kb": kb, "work": work, "bare": kb / "repo.git", "blob": blob, "roots": [kb]}
+        return {"kb": kb, "work": work, "bare": bare.resolve(), "blob": blob, "git": git,
+                "roots": [kb, srv.WORKSPACE.resolve()]}
+
+    @pytest.fixture
+    def pr_checkout(self, srv, repo):
+        bare = srv.REPOS_DIR / "org__svc-a.git"
+        subprocess.check_call(["git", "clone", "-q", "--bare", str(repo["work"]), str(bare)])
+        top = srv.PRS_DIR / "org__svc-a__7"
+        srv.PRS_DIR.mkdir(parents=True)
+        subprocess.check_call(["git", "-C", str(bare), "worktree", "add", "-q", "--detach", str(top), "main"])
+        return top.resolve()
 
     def _read(self, srv, repo, *args, cwd=None):
         out, truncated, code, err = srv.git_read(list(args), cwd or repo["work"], repo["roots"])
@@ -700,6 +755,7 @@ class TestGitRead:
 
     def test_bare_clones_work_and_leave_secrets_out(self, srv, repo):
         out, code, _ = self._read(srv, repo, "--repo", str(repo["bare"]), "log", "-p")
+        assert "protocol.https.allow=always" in srv.GIT_READ_FETCH_CONFIG
         assert code == 0 and "print('again')" in out and "SECRET" not in out
         out, code, _ = self._read(srv, repo, f"--repo={repo['bare']}", "show", "HEAD:app.py")
         assert code == 0 and "again" in out
@@ -757,18 +813,81 @@ class TestGitRead:
         out, truncated, _, _ = srv.git_read(["log", "-p"], repo["work"], repo["roots"])
         assert truncated and len(out) == 20
 
-    def test_env_turns_off_config_and_redirects(self, srv, repo, monkeypatch):
+    def test_env_turns_off_config_and_redirects(self, srv, monkeypatch):
         monkeypatch.setenv("GIT_DIR", "/etc")
         monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.pager=sh'")
-        env = srv.git_read_env(repo["work"] / ".git")
+        env = srv.git_read_env(False)
         assert "GIT_DIR" not in env and "GIT_CONFIG_PARAMETERS" not in env
-        assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
-        assert env["GIT_PAGER"] == "cat"
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_ATTR_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull and env["GIT_PAGER"] == "cat"
+        assert "GIT_CONFIG_GLOBAL" not in srv.git_read_env(True)
 
-    def test_partial_clones_keep_the_credential_helper(self, srv, repo):
-        config = repo["bare"] / "config"
+    def test_global_config_is_kept_by_location_not_by_the_repos_own_config(self, srv, repo, pr_checkout):
+        config = repo["work"] / ".git" / "config"
         config.write_text(config.read_text() + "[remote \"origin\"]\n\tpromisor = true\n")
-        assert "GIT_CONFIG_GLOBAL" not in srv.git_read_env(repo["bare"])
+        assert srv.find_git_repo(repo["work"], repo["work"], repo["roots"])[2] is False
+        assert srv.find_git_repo(repo["bare"], repo["work"], repo["roots"])[2] is True
+        assert srv.find_git_repo(pr_checkout, pr_checkout, repo["roots"])[2] is True
+
+    def test_pr_checkout_works_and_nested_or_other_repos_are_refused(self, srv, repo, pr_checkout):
+        out, _, code, _ = srv.git_read(["show", "HEAD:app.py"], pr_checkout, repo["roots"])
+        assert code == 0 and b"again" in out
+        subprocess.check_call(["git", "init", "-q", "--bare", str(pr_checkout / "fake.git")])
+        subprocess.check_call(["git", "init", "-q", str(pr_checkout / "inner")])
+        for nested in ("fake.git", "inner"):
+            with pytest.raises(srv.GitReadRefused, match="inside a PR checkout"):
+                srv.git_read(["--repo", str(pr_checkout / nested), "log"], pr_checkout, repo["roots"])
+        with pytest.raises(srv.GitReadRefused, match="only this chat's own PR checkout"):
+            srv.git_read(["--repo", str(pr_checkout), "log"], repo["work"], repo["roots"])
+
+    def test_fake_repos_outside_the_clone_caches_are_refused(self, srv, repo):
+        subprocess.check_call(["git", "init", "-q", "--bare", str(repo["kb"] / "fake.git")])
+        with pytest.raises(srv.GitReadRefused, match="bare repo outside PRism's clone cache"):
+            srv.git_read(["--repo", str(repo["kb"] / "fake.git"), "log"], repo["work"], repo["roots"])
+        (srv.CHAT_REPOS_DIR / "not-a-clone").mkdir()
+        with pytest.raises(srv.GitReadRefused, match="not one of PRism's clones"):
+            srv.git_read(["--repo", str(srv.CHAT_REPOS_DIR / "not-a-clone"), "log"], repo["work"], repo["roots"])
+        (srv.WORKSPACE / "other").mkdir()
+        with pytest.raises(srv.GitReadRefused, match="PRism's workspace"):
+            srv.git_read(["--repo", str(srv.WORKSPACE / "other"), "log"], repo["work"], repo["roots"])
+
+    def test_git_pointer_files_must_stay_inside_the_roots(self, srv, repo, tmp_path):
+        outside = tmp_path / "outside"
+        subprocess.check_call(["git", "init", "-q", str(outside)])
+        pointer = repo["kb"] / "pointer"
+        pointer.mkdir()
+        (pointer / ".git").write_text(f"gitdir: {outside / '.git'}\n")
+        with pytest.raises(srv.GitReadRefused, match="points outside"):
+            srv.git_read(["--repo", str(pointer), "log"], repo["work"], repo["roots"])
+        subprocess.check_call(repo["git"] + ["worktree", "add", "-q", "--detach", str(repo["kb"] / "wt"), "main"])
+        out, _, code, _ = srv.git_read(["--repo", str(repo["kb"] / "wt"), "show", "HEAD:app.py"], repo["work"],
+                                       repo["roots"])
+        assert code == 0 and b"again" in out
+
+    def test_textconv_and_filters_in_the_repo_never_run(self, srv, repo, tmp_path, monkeypatch):
+        marker = tmp_path / "ran"
+        (repo["work"] / ".gitattributes").write_text("* diff=tc filter=x\n")
+        for key, value in (("diff.tc.textconv", f"sh -c 'touch {marker}; cat \"$0\"'"),
+                           ("filter.x.clean", f"sh -c 'touch {marker}; cat'")):
+            subprocess.check_call(["git", "-C", str(repo["work"]), "config", key, value])
+        (repo["work"] / "app.py").write_text("print('changed')\n")
+        commands = []
+        real = srv.run_capped
+
+        def record(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return real(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(srv, "run_capped", record)
+        for args in (["blame", "app.py"], ["diff"], ["status"], ["log", "-p"], ["show", "HEAD:app.py"],
+                     ["diff", "HEAD~1", "HEAD"]):
+            srv.git_read(args, repo["work"], repo["roots"])
+            assert not marker.exists(), args
+        assert all({"protocol.allow=never", "protocol.file.allow=never", "core.sshCommand=false",
+                    "core.attributesFile=/dev/null", "filter.x.clean="} <= set(c) for c in commands[1:] if
+                   "config" not in c)
+        subprocess.Popen(["git", "-C", str(repo["work"]), "blame", "app.py"], stdout=subprocess.DEVNULL).wait()
+        assert marker.exists()  # the driver is real: plain git runs it
 
     def test_cli_reads_with_the_chat_roots(self, srv, repo, monkeypatch, capsys):
         srv.CONFIG["knowledge_bases"] = [_kb(repo["kb"])]

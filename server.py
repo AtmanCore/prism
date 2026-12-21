@@ -2616,8 +2616,10 @@ SECRET_FILE_PATTERNS = (
     ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
     "id_ed25519*", "credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
     ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
-    ".kube/config", ".git/config", "*.git/config", ".ssh/**", ".aws/**", ".gnupg/**", ".config/gh/**",
-    ".config/gcloud/**",
+    ".kube/config", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
+    "secrets.yml", "secrets.yaml", ".vault-token", ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
+    ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
+    ".config/gcloud/**", ".config/doctl/**",
 )
 GH_READ_COMMANDS = ("gh pr view", "gh pr diff", "gh pr checks", "gh pr list", "gh issue view", "gh issue list",
                     "gh search")
@@ -2672,13 +2674,15 @@ def configured_kb_dirs() -> tuple[list[Path], list[dict]]:
             continue
         path = xpath(kb["path"])
         name = kb.get("name") or kb.get("id")
+        problem = read_dir_problem(path.resolve()) if path.is_dir() else None
         if not path.is_dir():
             reason = "not mounted in this container" if IN_DOCKER else "folder missing"
-        elif contains_prism_folder(path):
-            reason = "it contains PRism's own folder, so the chat can't read it"
+        elif problem:
+            reason = f"{problem}, so the chat can't read it"
             if str(path) not in _WARNED_READ_DIRS:
                 _WARNED_READ_DIRS.add(str(path))
-                log.warning("knowledge base %s at %s contains PRism's own folder; the chat won't read it", name, path)
+                log.warning("knowledge base %s at %s: %s; the chat won't read it (reviews still do)", name, path,
+                            problem)
         else:
             present.append(path)
             continue
@@ -3190,7 +3194,12 @@ REF_PATTERN_RE = re.compile(r"^[A-Za-z0-9*?._/-]+$")
 UNSAFE_FORMAT_RE = re.compile(r"%G|%\(signature|%\(raw", re.I)
 # Settings in a repo's own config that would run a program during a read.
 GIT_READ_CONFIG = ("core.fsmonitor=false", "core.pager=cat", "log.showSignature=false", "diff.external=",
-                   "core.hooksPath=/dev/null")
+                   "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "protocol.allow=never",
+                   "protocol.file.allow=never")
+# PRism's own blobless clones download file contents on demand, over the clone_url's protocol.
+GIT_READ_FETCH_CONFIG = ("protocol.https.allow=always", "protocol.ssh.allow=always")
+# Your own repos never need the network for a read, so nothing may run ssh.
+GIT_READ_LOCAL_CONFIG = ("core.sshCommand=false",)
 
 
 class GitReadRefused(ValueError):
@@ -3206,20 +3215,71 @@ def secret_exclude_pathspecs() -> list[str]:
     return [f":(exclude,glob,icase)**/{pattern}" for pattern in SECRET_FILE_PATTERNS]
 
 
-def find_git_repo(start: Path, roots: list[Path]) -> tuple[Path, Path | None]:
-    """(git dir, work tree or None if bare) for `start` or the nearest parent that's a repo, inside the roots."""
+def looks_like_bare_repo(path: Path) -> bool:
+    return (path / "HEAD").is_file() and (path / "objects").is_dir() and (path / "refs").is_dir()
+
+
+def pointer_git_dir(top: Path) -> Path | None:
+    """The git dir a `.git` pointer file (worktrees, submodules) names, resolved."""
+    pointer = (top / ".git").read_text(errors="replace").strip()
+    return (top / pointer[len("gitdir:"):].strip()).resolve() if pointer.startswith("gitdir:") else None
+
+
+def is_prism_worktree_git_dir(git_dir: Path) -> bool:
+    """`REPOS_DIR/<name>.git/worktrees/<id>`: a worktree PRism made for a PR."""
+    bare = git_dir.parent.parent
+    return (git_dir.parent.name == "worktrees" and bare.name.endswith(".git")
+            and bare.parent == REPOS_DIR.resolve())
+
+
+def refuse_nested_repos(start: Path, top: Path) -> None:
+    """A repo inside a PR checkout or a clone is the PR's own content, with its own config and attributes."""
+    for folder in (start, *start.parents):
+        if folder == top:
+            return
+        if (folder / ".git").exists() or looks_like_bare_repo(folder):
+            raise GitReadRefused(f"{folder}: a git repo inside a PR checkout or clone; git-read won't use it")
+
+
+def find_git_repo(start: Path, cwd: Path, roots: list[Path]) -> tuple[Path, Path | None, bool]:
+    """(git dir, work tree or None if bare, PRism-made?) for the repo at or above `start`.
+
+    Only three kinds: bare clones directly in PRism's clone caches, this chat's own PR checkout, and
+    ordinary repos in a knowledge base or a chat.read_dirs folder. Anything else that looks like a repo
+    could be PR content shipping its own config (textconv, filters, sshCommand), so it's refused."""
+    for cache in (REPOS_DIR.resolve(), CHAT_REPOS_DIR.resolve()):
+        if start != cache and start.is_relative_to(cache):
+            bare = cache / start.relative_to(cache).parts[0]
+            if not bare.name.endswith(".git") or not looks_like_bare_repo(bare):
+                raise GitReadRefused(f"{start}: not one of PRism's clones")
+            refuse_nested_repos(start, bare)
+            return bare, None, True
+    prs = PRS_DIR.resolve()
+    if start != prs and start.is_relative_to(prs):
+        top = prs / start.relative_to(prs).parts[0]
+        here = cwd.resolve()
+        if here != top and not here.is_relative_to(top):
+            raise GitReadRefused(f"{start}: git-read reads only this chat's own PR checkout, not other PRs'")
+        refuse_nested_repos(start, top)
+        git_dir = pointer_git_dir(top) if (top / ".git").is_file() else None
+        if git_dir is None or not is_prism_worktree_git_dir(git_dir):
+            raise GitReadRefused(f"{top}: not a checkout PRism made")
+        return git_dir, top, True
+    if start.is_relative_to(WORKSPACE.resolve()):
+        raise GitReadRefused(f"{start}: in PRism's workspace, git-read reads only the PR checkout and clones")
     for candidate in (start, *start.parents):
         if search_root_for(candidate, roots) is None:
             break
         dot_git = candidate / ".git"
         if dot_git.is_dir():
-            return dot_git, candidate
+            return dot_git.resolve(), candidate, False
         if dot_git.is_file():
-            pointer = dot_git.read_text(errors="replace").strip()
-            if pointer.startswith("gitdir:"):
-                return (candidate / pointer[len("gitdir:"):].strip()).resolve(), candidate
-        if (candidate / "HEAD").is_file() and (candidate / "objects").is_dir() and (candidate / "refs").is_dir():
-            return candidate, None
+            git_dir = pointer_git_dir(candidate)
+            if git_dir is None or not (search_root_for(git_dir, roots) or is_prism_worktree_git_dir(git_dir)):
+                raise GitReadRefused(f"{candidate}: its .git points outside the folders this chat can read")
+            return git_dir, candidate, False
+        if looks_like_bare_repo(candidate):
+            raise GitReadRefused(f"{candidate}: a bare repo outside PRism's clone cache; git-read won't use it")
     raise GitReadRefused(f"{start}: not a git repo in the folders this chat can read")
 
 
@@ -3328,18 +3388,29 @@ def build_git_read(subcommand: str, args: list[str], base: list[str], env: dict,
             raise GitReadRefused("diff of two <rev>:<path> files takes no other paths")
     elif spec.pathspec:
         paths = [f":(literal){path}" for path in paths] + secret_exclude_pathspecs()
-    safety = ["--no-ext-diff", "--no-textconv"] if subcommand in ("log", "show", "diff") else []
+    safety = (["--no-ext-diff", "--no-textconv"] if subcommand in ("log", "show", "diff")
+              else ["--no-textconv"] if subcommand == "blame" else [])
     return [subcommand, *spec.prefix, *safety, *options, *positional, *(["--", *paths] if paths else [])]
 
 
-def git_read_env(git_dir: Path) -> dict:
-    """child_env() minus anything that redirects git, with system and (except partial clones) global config off."""
+def git_read_env(prism_made: bool) -> dict:
+    """child_env() minus anything that redirects git, with system config and attributes off. Global config
+    stays only for PRism's own clones and checkout: their blobless clones fetch with your credential helper."""
     env = {k: v for k, v in child_env().items() if not k.startswith("GIT_") or k == "GIT_TERMINAL_PROMPT"}
-    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
-    promisor = (git_dir / "config").is_file() and "promisor = true" in (git_dir / "config").read_text(errors="replace")
-    if not promisor:  # PRism's blobless clones download files on demand with your credential helper
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_PAGER": "cat", "PAGER": "cat",
+                "GIT_OPTIONAL_LOCKS": "0"})
+    if not prism_made:
         env["GIT_CONFIG_GLOBAL"] = os.devnull
     return env
+
+
+def filter_overrides(base: list[str], env: dict, deadline: float) -> list[str]:
+    """`-c filter.<name>.<step>=` for every filter the repo's config defines, so a read never runs one."""
+    out, _, code, _ = run_capped(base + ["config", "--get-regexp", r"^filter\."], env, deadline, 100_000)
+    keys = [line.split(" ", 1)[0] for line in out.decode(errors="replace").splitlines()] if code == 0 else []
+    names = {key[len("filter."):key.rfind(".")] for key in keys}
+    return [arg for name in sorted(names) for step in ("clean", "smudge", "process")
+            for arg in ("-c", f"filter.{name}.{step}=")]
 
 
 _CLI_CHILDREN: list[subprocess.Popen] = []
@@ -3403,12 +3474,13 @@ def git_read(args: list[str], cwd: Path, roots: list[Path]) -> tuple[bytes, bool
     start = Path(os.path.expanduser(repo_arg)).resolve() if repo_arg else cwd.resolve()
     if search_root_for(start, roots) is None:
         raise GitReadRefused(f"{repo_arg or start}: outside the folders this chat can read")
-    git_dir, work_tree = find_git_repo(start, roots)
-    env = git_read_env(git_dir)
+    git_dir, work_tree, prism_made = find_git_repo(start, cwd, roots)
+    env = git_read_env(prism_made)
     base = ["git", f"--git-dir={git_dir}", *([f"--work-tree={work_tree}"] if work_tree else [])]
-    for setting in GIT_READ_CONFIG:
+    for setting in GIT_READ_CONFIG + (GIT_READ_FETCH_CONFIG if prism_made else GIT_READ_LOCAL_CONFIG):
         base += ["-c", setting]
     deadline = time.monotonic() + GIT_READ_BUDGET_SEC
+    base += filter_overrides(base, env, deadline)
     command = build_git_read(args[0], args[1:], base, env, deadline)
     return run_capped(base + command, env, deadline, GIT_READ_MAX_BYTES, cwd=work_tree or git_dir)
 
