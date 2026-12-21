@@ -396,7 +396,7 @@ class TestFetchRepoForChat:
         cmds = [c["cmd"] for c in fake_run.calls]
         ref = srv.fetched_ref("pull/3/head")
         assert cmds == [["git", "fetch", "--quiet", "--no-tags", "origin", f"+pull/3/head:{ref}"],
-                        ["git", "rev-parse", ref]]
+                        ["git", "rev-parse", f"{ref}^{{commit}}"]]
         assert all(c["cwd"] == dest for c in fake_run.calls)
 
     def test_nested_ref_names_cannot_collide(self, srv):
@@ -1245,6 +1245,21 @@ class TestEleventhReviewFixes:
 
     def test_grep_and_glob_are_denied(self, srv):
         assert {"Grep", "Glob"} <= set(srv.CHAT_EXTRA_DENY)
+
+
+class TestFourteenthReviewChecks:
+    @pytest.mark.parametrize("reader", ["expand", "fmt", "join", "pr", "shuf", "xargs", "ps", "lsof", "readlink"])
+    def test_more_readers_are_denied(self, srv, reader):
+        assert f"Bash({reader}:*)" in srv.CHAT_EXTRA_DENY
+
+    @pytest.mark.parametrize("name", [".git/modules/lib/config", ".git/worktrees/w/config.worktree",
+                                      "clone.git/modules/x/config", ".git/config"])
+    def test_nested_git_configs_are_secret(self, srv, name):
+        assert srv.is_secret_path(tuple(name.split("/")))
+
+    @pytest.mark.parametrize("name", ["config", "src/config", "docs/git/config.md"])
+    def test_ordinary_config_names_stay_readable(self, srv, name):
+        assert not srv.is_secret_path(tuple(name.split("/")))
 
 
 class TestGitReadRefFormats:

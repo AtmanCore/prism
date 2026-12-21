@@ -2618,7 +2618,8 @@ SECRET_FILE_PATTERNS = (
     "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
     "id_ed25519*", "*credentials*.json", ".credentials.json", "*service-account*.json", ".netrc", ".git-credentials",
     ".npmrc", ".pypirc", ".pgpass", ".htpasswd", "*.tfstate", "*.tfstate.backup", "*.tfvars", ".docker/config.json",
-    ".kube/**", ".git/config", "*.git/config", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
+    ".kube/**", ".git/config", "*.git/config", ".git/**/config", ".git/**/config.worktree",
+    "*.git/**/config", "*.git/**/config.worktree", "*.p8", "*.gpg", "*.asc", "*.ovpn", "secrets.json",
     "secrets.yml", "secrets.yaml", ".vault-token", ".yarnrc.yml", ".dockercfg", ".boto", ".s3cfg", "*_history",
     ".m2/settings.xml", ".gem/credentials", ".ssh/**", ".aws/**", ".azure/**", ".gnupg/**", ".config/gh/**",
     ".config/gcloud/**", ".config/doctl/**", "_netrc", ".yarnrc", ".terraform/**", ".claude/settings.local.json",
@@ -2649,6 +2650,8 @@ SHELL_FILE_READERS = (
     "od", "hexdump", "xxd", "base64", "fold", "paste", "column", "uniq", "tr", "sort", "awk", "sed", "diff",
     "cmp", "comm", "find", "more", "less", "bat", "jq", "yq", "zcat", "gzcat", "bzcat", "xzcat", "zgrep",
     "wc",  # --files0-from=<file> prints the file's contents in its error
+    "expand", "unexpand", "fmt", "join", "pr", "tsort", "shuf", "look", "xargs", "ps", "lsof", "readlink",
+    "realpath", "split", "csplit", "iconv", "pv", "vis", "unvis",  # real claude -p refused these already
 )
 # The agent's environment holds your tokens. Real `claude -p` runs refused `echo $VAR`, `printenv` and `env`
 # already; these rules keep it that way whatever Claude Code auto-approves.
@@ -3034,7 +3037,7 @@ def fetch_repo_for_chat(repo: str, ref: str | None = None) -> tuple[Path, str | 
         sha = None
         if ref is not None:
             run_until(["git", "fetch", "--quiet", "--no-tags", "origin", f"+{ref}:{fetched_ref(ref)}"], dest, deadline)
-            sha = run_until(["git", "rev-parse", fetched_ref(ref)], dest, deadline).strip()
+            sha = run_until(["git", "rev-parse", f"{fetched_ref(ref)}^{{commit}}"], dest, deadline).strip()
         (dest / CHAT_REPO_USED_MARKER).touch()
     return dest, sha
 
@@ -3111,6 +3114,9 @@ def is_secret_path(parts: tuple[str, ...]) -> bool:
     """Whether a path (as parts relative to a search root) matches SECRET_FILE_PATTERNS, ignoring case.
     `dir/**` patterns match the folder anywhere in the path; the others must match the path's end."""
     parts = tuple(part.lower() for part in parts)
+    if parts and parts[-1] in ("config", "config.worktree") \
+            and any(part == ".git" or part.endswith(".git") for part in parts[:-1]):
+        return True  # git config at any depth (submodules, worktrees): the `.git/**/config` patterns
     for pattern in SECRET_FILE_PATTERNS:
         is_dir_pattern = pattern.endswith("/**")
         base = pattern[:-3] if is_dir_pattern else pattern
